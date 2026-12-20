@@ -84,7 +84,10 @@ class DbusSystemdBackend:
     async def state(self, unit: str) -> UnitState:
         """Read unit properties from systemd's D-Bus object."""
         manager = self._require_manager()
-        path = await manager.call_get_unit(unit)
+        try:
+            path = await manager.call_get_unit(unit)
+        except Exception:
+            path = await manager.call_load_unit(unit)
         interface = await self._unit_interface(path)
         properties = await interface.call_get_all("org.freedesktop.systemd1.Unit")
         service_properties = await interface.call_get_all(

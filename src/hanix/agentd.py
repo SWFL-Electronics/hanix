@@ -1,22 +1,26 @@
 """Executable node-agent heartbeat loop."""
 
 import argparse
+import asyncio
 import json
 import os
 import shutil
 import socket
 import subprocess
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
+from typing import Any, Literal, cast
 
 import psutil  # type: ignore[import-untyped]
+from dbus_next.aio import MessageBus  # type: ignore[attr-defined]
+from dbus_next.constants import BusType
 
 from hanix.agent import NodeHeartbeat, NodeRegistration
 from hanix.etcd import EtcdClient, EtcdEndpoint
+from hanix.health import HealthPolicy, ReadinessChecker
 from hanix.manifest import InstalledManifestReader
 from hanix.resource import ResourceObserver
+from hanix.systemd import DbusSystemdBackend, SystemdAdapter
 
 
 class AgentDaemon:
@@ -45,6 +49,7 @@ class AgentDaemon:
         self._manifest_directory = Path("/etc/hanix")
         self._resources = ResourceObserver(lambda: shutil.disk_usage("/").free)
         self._session_id: str | None = None
+        self._generations: dict[str, int] = {}
 
     def run(self) -> None:
         """Connect, register, and renew the lease in a bounded loop."""
@@ -53,7 +58,7 @@ class AgentDaemon:
         self._publish_installed_manifest()
         while True:
             self._publish_observations()
-            self._apply_assignment()
+            asyncio.run(self._reconcile_applications())
             time.sleep(self._interval)
             self._heartbeat.heartbeat()
 
@@ -64,48 +69,176 @@ class AgentDaemon:
         )
         self._client.put(f"/hanix/v1/installed/{self._node_id}", manifest.serialize())
 
-    def _apply_assignment(self) -> None:
-        """Start the assigned local unit only when its node identity matches."""
-        raw = self._client.get("/hanix/v1/assignments/hanix-portal")
-        if raw is None:
-            return
-        assignment = json.loads(raw)
-        if assignment.get("node_id") != self._node_id:
-            self._stop_assigned_unit(assignment)
-            return
-        if assignment.get("session_id") != self._session_id:
-            self._stop_assigned_unit(assignment)
-            return
-        subprocess.run(
-            [
-                "/run/wrappers/bin/sudo",
-                "-n",
-                "/run/current-system/sw/bin/systemctl",
-                "start",
-                assignment["unit"],
-            ],
-            check=True,
-            timeout=10,
+    async def _reconcile_applications(self) -> None:
+        """Reconcile every installed application against its current assignment."""
+        manifest = InstalledManifestReader().read(
+            self._manifest_directory, self._hostname, self._system_revision()
+        )
+        applications = {
+            cast(str, item["instanceId"]): item for item in manifest.applications
+        }
+        assignments = self._client.get_prefix("/hanix/v1/assignments/")
+        active: dict[str, object] = {}
+        for key, raw in assignments:
+            try:
+                active[key.rsplit("/", 1)[1]] = json.loads(raw)
+            except (json.JSONDecodeError, IndexError):
+                continue
+        allowed = {
+            unit
+            for app in applications.values()
+            for unit in cast(list[str], app["units"])
+        }
+        bus = MessageBus(bus_type=BusType.SYSTEM)
+        backend = DbusSystemdBackend(bus)
+        await backend.connect()
+        adapter = SystemdAdapter(allowed, backend)
+        try:
+            for instance, app in applications.items():
+                assignment = active.get(instance)
+                if not isinstance(assignment, dict):
+                    assignment = {}
+                assignment = cast(dict[str, Any], assignment)
+                owns = self._assignment_is_current(
+                    assignment,
+                    app,
+                    self._generations.get(instance, 0),
+                    time.time(),
+                )
+                if owns:
+                    self._generations[instance] = assignment["generation"]
+                unit_ready: list[bool] = []
+                for unit in cast(list[str], app["units"]):
+                    try:
+                        state = await adapter.state(unit)
+                        if owns and state.active != "active":
+                            await adapter.start(unit)
+                        elif not owns and state.active == "active":
+                            await adapter.stop(unit)
+                        deadline = time.monotonic() + cast(
+                            int, app.get("startupTimeout", 30)
+                        )
+                        while owns and time.monotonic() < deadline:
+                            state = await adapter.state(unit)
+                            if state.active == "failed" or state.result not in (
+                                "success",
+                                "unknown",
+                                "",
+                            ):
+                                break
+                            if state.active == "active":
+                                break
+                            await asyncio.sleep(0.25)
+                        policy = HealthPolicy(
+                            cast(
+                                Literal["systemd", "tcp", "http"],
+                                app.get("readiness", "systemd"),
+                            )
+                        )
+                        port = app.get("port")
+                        ready = (
+                            owns
+                            and state.active == "active"
+                            and ReadinessChecker(policy).check(
+                                port=cast(int | None, port), path="/health"
+                            )
+                        )
+                        unit_ready.append(ready)
+                        observation = {
+                            "activeState": state.active,
+                            "subState": state.substate,
+                            "result": state.result,
+                            "ready": ready,
+                            "status": self._unit_status(owns, state.active, ready),
+                            "observedAt": time.time(),
+                            "sessionId": self._session_id,
+                            "generation": assignment.get("generation")
+                            if owns
+                            else None,
+                            "specDigest": app["specDigest"],
+                        }
+                    except Exception as error:
+                        unit_ready.append(False)
+                        observation = {
+                            "activeState": "unknown",
+                            "subState": "unknown",
+                            "result": type(error).__name__,
+                            "ready": False,
+                            "status": "failed" if owns else "stopped",
+                            "observedAt": time.time(),
+                            "sessionId": self._session_id,
+                            "generation": assignment.get("generation")
+                            if owns
+                            else None,
+                            "specDigest": app["specDigest"],
+                        }
+                    self._client.put(
+                        f"/hanix/v1/nodes/{self._node_id}/units/{unit}",
+                        json.dumps(observation, sort_keys=True),
+                    )
+                ready = bool(unit_ready) and all(unit_ready)
+                self._client.put(
+                    f"/hanix/v1/nodes/{self._node_id}/apps/{instance}",
+                    json.dumps(
+                        {
+                            "status": "healthy"
+                            if ready
+                            else "failed"
+                            if owns
+                            else "stopped",
+                            "ready": ready,
+                            "observedAt": time.time(),
+                            "sessionId": self._session_id,
+                            "generation": assignment.get("generation")
+                            if owns
+                            else None,
+                            "specDigest": app["specDigest"],
+                        },
+                        sort_keys=True,
+                    ),
+                )
+        finally:
+            bus.disconnect()  # type: ignore[no-untyped-call]
+
+    def _assignment_is_current(
+        self,
+        assignment: dict[str, Any],
+        application: dict[str, object],
+        minimum_generation: int,
+        now: float,
+    ) -> bool:
+        """Require current identity, generation, spec, expiry, and storage."""
+        generation = assignment.get("generation")
+        expiry = assignment.get("expiresAt")
+        return (
+            assignment.get("node_id") == self._node_id
+            and assignment.get("session_id") == self._session_id
+            and assignment.get("specDigest") == application.get("specDigest")
+            and isinstance(generation, int)
+            and generation >= minimum_generation
+            and isinstance(expiry, (int, float))
+            and expiry > now
+            and self._storage_available(application)
         )
 
-    def _stop_assigned_unit(self, assignment: dict[str, object]) -> None:
-        """Stop a local managed unit when this node lacks current ownership."""
-        unit = assignment.get("unit")
-        if not isinstance(unit, str) or not unit:
-            return
-        result = subprocess.run(
-            [
-                "/run/wrappers/bin/sudo",
-                "-n",
-                "/run/current-system/sw/bin/systemctl",
-                "stop",
-                unit,
-            ],
-            check=False,
-            timeout=10,
+    def _storage_available(self, application: dict[str, object]) -> bool:
+        """Require declared shared paths before starting storage-backed apps."""
+        if not application.get("storageRequired"):
+            return True
+        return os.path.ismount("/srv/hanix") and all(
+            isinstance(path, str)
+            and os.path.realpath(path).startswith("/srv/hanix/")
+            and os.path.exists(path)
+            for path in cast(list[object], application.get("storage", []))
         )
-        if result.returncode not in (0, 5):
-            raise subprocess.CalledProcessError(result.returncode, result.args)
+
+    def _unit_status(self, owns: bool, state: str, ready: bool) -> str:
+        """Classify an observed unit without treating missing state as healthy."""
+        if ready:
+            return "healthy"
+        if not owns:
+            return "stopped"
+        return "failed" if state == "failed" else "starting"
 
     def _publish_observations(self) -> None:
         """Publish current resources and managed-unit state for scheduling."""
@@ -135,32 +268,6 @@ class AgentDaemon:
                 },
                 sort_keys=True,
             ),
-        )
-        try:
-            state = subprocess.run(
-                [
-                    "/run/current-system/sw/bin/systemctl",
-                    "is-active",
-                    "hanix-portal.service",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=5,
-            ).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            state = "unknown"
-        ready = False
-        try:
-            with urllib.request.urlopen(
-                "http://127.0.0.1:8080/health", timeout=2
-            ) as response:
-                ready = 200 <= response.status < 400
-        except (OSError, urllib.error.URLError):
-            pass
-        self._client.put(
-            f"/hanix/v1/nodes/{self._node_id}/units/hanix-portal.service",
-            json.dumps({"activeState": state, "ready": ready}, sort_keys=True),
         )
 
     def _storage_observation(self) -> dict[str, object]:

@@ -2,6 +2,11 @@
 
 let
   settings = config.services.hanix.agent;
+  managedUnits = lib.unique (lib.concatMap
+    (app: if app.enabled then app.units else [ ])
+    (lib.attrValues (config.services.hanix.hanixapp or { })));
+  unitList = builtins.toJSON managedUnits;
+  agentUser = builtins.toJSON settings.user;
 in
 {
   options.services.hanix.agent = {
@@ -23,6 +28,19 @@ in
   };
 
   config = lib.mkIf settings.enable {
+    security.polkit.enable = true;
+    security.polkit.extraConfig = ''
+      polkit.addRule(function(action, subject) {
+        const units = ${unitList};
+        const unit = action.lookup("unit");
+        const verb = action.lookup("verb");
+        if (subject.user === ${agentUser} &&
+            action.id === "org.freedesktop.systemd1.manage-units" &&
+            units.includes(unit) && ["start", "stop"].includes(verb)) {
+          return polkit.Result.YES;
+        }
+      });
+    '';
     users.groups.${settings.group} = { };
     users.users.${settings.user} = {
       isSystemUser = true;

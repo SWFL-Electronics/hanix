@@ -6,18 +6,36 @@ let
     import asyncio
     from dbus_next.aio import MessageBus
     from dbus_next.constants import BusType
-    from hanix.systemd import DbusSystemdBackend, SystemdAdapter
+    from hanix.systemd import DbusSystemdBackend, SystemdAdapter, SystemdError
 
     async def check():
         backend = DbusSystemdBackend(MessageBus(bus_type=BusType.SYSTEM))
         await backend.connect()
-        adapter = SystemdAdapter({"hanix-dbus-fixture.service"}, backend)
+        adapter = SystemdAdapter(
+            {"hanix-dbus-fixture.service", "hanix-dbus-failed-fixture.service"},
+            backend,
+        )
         state = await adapter.state("hanix-dbus-fixture.service")
         assert state.active == "active"
         await adapter.stop("hanix-dbus-fixture.service")
+        state = await adapter.state("hanix-dbus-fixture.service")
+        assert state.active == "inactive"
         await adapter.start("hanix-dbus-fixture.service")
         state = await adapter.state("hanix-dbus-fixture.service")
         assert state.active == "active"
+        try:
+            await adapter.start("sshd.service")
+            raise AssertionError("undeclared unit was accepted")
+        except SystemdError:
+            pass
+        await adapter.start("hanix-dbus-failed-fixture.service")
+        for _ in range(20):
+            failed = await adapter.state("hanix-dbus-failed-fixture.service")
+            if failed.active == "failed":
+                break
+            await asyncio.sleep(0.1)
+        assert failed.active == "failed"
+        assert failed.result == "exit-code"
 
     asyncio.run(check())
   '';
@@ -32,6 +50,12 @@ in
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
         ExecStart = "${pkgs.coreutils}/bin/sleep 300";
+        Restart = "no";
+      };
+    };
+    systemd.services.hanix-dbus-failed-fixture = {
+      serviceConfig = {
+        ExecStart = "${pkgs.coreutils}/bin/false";
         Restart = "no";
       };
     };
