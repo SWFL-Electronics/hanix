@@ -56,9 +56,39 @@ class TestCommandLine:
                     return self.active
                 return "pinned metadata"
 
+        class Etcd:
+            """Provide an installed manifest with no app units to drain."""
+
+            def __init__(self, endpoints) -> None:
+                self.endpoints = endpoints
+
+            def connect(self) -> None:
+                return
+
+            def close(self) -> None:
+                return
+
+            def get(self, key: str):
+                if key.endswith("/installed/node-a"):
+                    return b'{"applications": []}'
+                return None
+
+            def get_prefix(self, prefix: str):
+                return ()
+
+            def put(self, key: str, value: str, lease=None) -> None:
+                return
+
+            def grant_lease(self, ttl: int):
+                return object()
+
+            def revoke_lease(self, lease) -> None:
+                return
+
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
         runner = Runner()
         monkeypatch.setattr("hanix.cli.ProcessRunner", lambda: runner)
+        monkeypatch.setattr("hanix.cli.EtcdClient", Etcd)
         arguments = [
             "deploy",
             "apply",
@@ -70,6 +100,8 @@ class TestCommandLine:
             "node-a",
             "--target",
             "192.0.2.11",
+            "--etcd-endpoint",
+            "192.0.2.10",
             "--operation-id",
             "op-1",
             "--previous-generation",

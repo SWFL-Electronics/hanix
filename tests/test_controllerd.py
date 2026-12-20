@@ -282,6 +282,67 @@ class TestControllerReconciliation:
         assert daemon._assignment_healthy("web", assignment, (), 110)
         assert not daemon._assignment_healthy("web", assignment, (), 140)
 
+    def test_node_drain_revokes_owner_and_reassigns_away(self) -> None:
+        """Do not renew or reuse a worker while its maintenance lease exists."""
+        daemon = self._daemon(self._snapshot())
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 4,
+            "specDigest": "digest",
+            "desiredState": "running",
+            "expiresAt": 130,
+            "unit": "web.service",
+        }
+        key = "/hanix/v1/assignments/web"
+        daemon._client.values[key] = json.dumps(assignment).encode()
+        identities = {
+            "slave-a": {"role": "slave", "maintenance": True},
+            "slave-b": {"role": "slave"},
+        }
+        installed = {
+            "slave-a": {"web": {"specDigest": "digest"}},
+            "slave-b": {"web": {"specDigest": "digest"}},
+        }
+        sessions = {"slave-a": "boot-a", "slave-b": "boot-b"}
+        daemon._reconcile_application(
+            "web",
+            self._app(),
+            "a" * 40,
+            identities,
+            sessions,
+            installed,
+            self._snapshot(),
+            100,
+        )
+        revoked = json.loads(daemon._client.values[key])
+        assert revoked["desiredState"] == "revoking"
+
+        proof = {
+            "released": True,
+            "sessionId": "boot-a",
+            "generation": 4,
+            "observedAt": 100,
+        }
+        proof_records = tuple(
+            (key, value)
+            for key, value in self._snapshot()
+            if key != "/hanix/v1/nodes/slave-a/apps/web"
+        ) + (("/hanix/v1/nodes/slave-a/apps/web", json.dumps(proof).encode()),)
+        daemon._reconcile_application(
+            "web",
+            self._app(),
+            "a" * 40,
+            identities,
+            sessions,
+            installed,
+            proof_records,
+            100,
+        )
+        moved = json.loads(daemon._client.values[key])
+        assert moved["node_id"] == "slave-b"
+
     def test_dependencies_require_fresh_healthy_provider(self) -> None:
         """Reject missing and stale provider status before assigning a consumer."""
         daemon = self._daemon(())

@@ -198,7 +198,9 @@ class AgentDaemon:
                             and not ready
                         )
                         unit_ready.append(ready)
-                        unit_released.append(not owns and state.active == "inactive")
+                        unit_released.append(
+                            not owns and state.active in {"inactive", "dead", "failed"}
+                        )
                         unit_failed.append(
                             state.active == "failed"
                             or state.result not in ("success", "unknown", "")

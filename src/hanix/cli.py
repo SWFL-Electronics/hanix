@@ -14,8 +14,10 @@ from hanix.deployment import (
     RemoteActivationRequest,
 )
 from hanix.enrollment import EnrollmentError, EnrollmentPlanner, EnrollmentRequest
+from hanix.etcd import EtcdClient, EtcdEndpoint
 from hanix.fleet import FleetDiscoveryError, FleetHydrator, TemplateInitializer
 from hanix.hardware import DiskFact
+from hanix.maintenance import NodeDrainCoordinator
 from hanix.operation import DeploymentStateMachine, SqliteOperationStore
 from hanix.planning import InstallationPlanner, InstallationRequest, PlanningError
 from hanix.service import DeploymentInputs, DeploymentService
@@ -74,6 +76,7 @@ class CommandLine:
         deploy_apply.add_argument("--previous-generation", required=True)
         deploy_apply.add_argument("--target", required=True)
         deploy_apply.add_argument("--user", default="moss")
+        deploy_apply.add_argument("--etcd-endpoint", action="append", required=True)
         status = deploy_commands.add_parser("status", help="show deployment status")
         status.add_argument("operation_id")
         rollback = deploy_commands.add_parser(
@@ -150,8 +153,14 @@ class CommandLine:
             if not arguments.previous_generation.startswith("/nix/store/"):
                 self._parser.error("previous generation must be a Nix store path")
             store = SqliteOperationStore(self._operation_database())
-            service = DeploymentService(ProcessRunner(), store)
+            etcd = EtcdClient(
+                tuple(EtcdEndpoint(endpoint) for endpoint in arguments.etcd_endpoint)
+            )
             try:
+                etcd.connect()
+                service = DeploymentService(
+                    ProcessRunner(), store, NodeDrainCoordinator(etcd)
+                )
                 operation = service.apply(
                     DeploymentInputs(
                         operation_id=arguments.operation_id,
@@ -186,6 +195,8 @@ class CommandLine:
                     )
                 )
                 return 1
+            finally:
+                etcd.close()
             print(json.dumps(operation.__dict__, sort_keys=True))
             return 0
         if arguments.deploy_command == "status":

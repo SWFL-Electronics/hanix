@@ -107,6 +107,9 @@ class ControllerDaemon:
                 sessions[node_id] = key.rsplit("/", 1)[1]
             elif key.endswith("/resources") and isinstance(record, dict):
                 identities.setdefault(node_id, {})["resources"] = record
+        for key, _ in self._client.get_prefix("/hanix/v1/maintenance/nodes/"):
+            node_id = key.rsplit("/", 1)[-1]
+            identities.setdefault(node_id, {})["maintenance"] = True
         now = time.time()
         for instance, application in applications.items():
             self._reconcile_application(
@@ -265,6 +268,12 @@ class ControllerDaemon:
             if current.get("desiredState") == "revoking":
                 if not self._release_proven(instance, current, records, now):
                     return
+            elif (
+                identities.get(cast(str, current.get("node_id")), {}).get("maintenance")
+                is True
+            ):
+                self._revoke(instance, current_raw, current, "node draining", now)
+                return
             elif self._assignment_healthy(instance, current, records, now):
                 refreshed = {**current, "expiresAt": now + self._interval * 3}
                 self._replace_assignment(key, current_raw, refreshed)
@@ -577,6 +586,7 @@ class ControllerDaemon:
             disk = resource.get("diskBytes")
             if (
                 identity.get("role") != "slave"
+                or identity.get("maintenance") is True
                 or node_id not in sessions
                 or not isinstance(memory, int)
                 or not isinstance(disk, int)

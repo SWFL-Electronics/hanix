@@ -12,6 +12,7 @@ from hanix.deployment import (
     StageBuilder,
     StageRequest,
 )
+from hanix.maintenance import DrainRequest, NodeDrainCoordinator
 from hanix.operation import (
     DeploymentOperation,
     DeploymentStateMachine,
@@ -38,11 +39,17 @@ class DeploymentInputs:
 class DeploymentService:
     """Coordinate source resolution, staging, activation, and state updates."""
 
-    def __init__(self, runner: BuildRunner, store: OperationStore) -> None:
+    def __init__(
+        self,
+        runner: BuildRunner,
+        store: OperationStore,
+        maintenance: NodeDrainCoordinator | None = None,
+    ) -> None:
         """Compose command boundaries with the durable operation state machine."""
         self._runner = runner
         self._store = store
         self._operations = DeploymentStateMachine(store)
+        self._maintenance = maintenance
 
     def apply(
         self, inputs: DeploymentInputs, approved: bool, timestamp: str
@@ -89,6 +96,7 @@ class DeploymentService:
                 user=inputs.user,
             )
         )
+        drain: DrainRequest | None = None
         try:
             self._operations.transition(inputs.operation_id, "validating", self._now())
             RemoteSourceResolver(self._runner).resolve(
@@ -113,6 +121,9 @@ class DeploymentService:
                 updated_at=self._now(),
             )
             self._store.save(operation)
+            if self._maintenance is not None:
+                drain = self._maintenance.begin(inputs.node)
+                self._maintenance.wait(drain)
             self._operations.transition(inputs.operation_id, "activating", self._now())
             RemoteActivationManager(self._runner).activate(
                 RemoteActivationRequest(
@@ -142,6 +153,9 @@ class DeploymentService:
                     inputs.operation_id, "failed", self._now(), str(error)
                 )
             raise
+        finally:
+            if drain is not None and self._maintenance is not None:
+                self._maintenance.finish(drain)
 
     def _now(self) -> str:
         """Return a fresh UTC timestamp for a persisted state transition."""
