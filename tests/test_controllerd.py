@@ -30,8 +30,9 @@ class MemoryClient:
             )
         )
 
-    def put(self, key: str, value: str) -> None:
+    def put(self, key: str, value: str, lease: object | None = None) -> None:
         """Store a controller observation."""
+        del lease
         self.values[key] = value.encode()
 
     def replace_assignment_if_leader(
@@ -108,6 +109,64 @@ class TestControllerReconciliation:
             "eligibleNodes": ["slave-a", "slave-b"],
             "mainUnit": "web.service",
         }
+
+    def test_routes_require_fresh_ready_owner_and_follow_declared_policy(self) -> None:
+        """Publish declared VIP route only for its current ready assignment."""
+        daemon = self._daemon(self._snapshot())
+        assignment = {
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 4,
+            "specDigest": "digest",
+            "desiredState": "running",
+            "expiresAt": 130,
+        }
+        daemon._client.values["/hanix/v1/assignments/web"] = json.dumps(
+            assignment
+        ).encode()
+        observed = {
+            "status": "healthy",
+            "ready": True,
+            "sessionId": "boot-a",
+            "generation": 4,
+            "specDigest": "digest",
+            "observedAt": 99,
+        }
+        records = self._snapshot() + (
+            ("/hanix/v1/nodes/slave-a/identity", b'{"address":"192.0.2.10"}'),
+            ("/hanix/v1/nodes/slave-a/apps/web", json.dumps(observed).encode()),
+        )
+        app = {
+            **self._app(),
+            "port": 8080,
+            "web": {"enable": True, "serveVip": True, "domain": "app.test"},
+            "sso": {"enable": True, "provider": "oidc"},
+        }
+
+        daemon._publish_routes({"web": app}, records, 100)
+        route_set = json.loads(daemon._client.values["/hanix/v1/routes/current"])
+        assert route_set["routes"] == [
+            {
+                "instanceId": "web",
+                "domain": "app.test",
+                "port": 8080,
+                "protocol": "http",
+                "sso": {"enable": True, "provider": "oidc"},
+                "nodeId": "slave-a",
+                "address": "192.0.2.10",
+                "generation": 4,
+                "specDigest": "digest",
+                "expiresAt": 130,
+            }
+        ]
+
+        observed["status"] = "failed"
+        failed = records + (
+            ("/hanix/v1/nodes/slave-a/apps/web", json.dumps(observed).encode()),
+        )
+        daemon._publish_routes({"web": app}, failed, 100)
+        route_set = json.loads(daemon._client.values["/hanix/v1/routes/current"])
+        assert route_set["routes"] == []
 
     def test_new_app_is_assigned_to_best_installed_eligible_node(self) -> None:
         """Choose the highest-capacity eligible worker with the matching spec."""

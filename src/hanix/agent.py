@@ -28,6 +28,7 @@ class NodeRegistration:
     role: str
     groups: tuple[str, ...]
     boot_id: str
+    address: str = ""
 
 
 class NodeHeartbeat:
@@ -49,6 +50,7 @@ class NodeHeartbeat:
             "hostname": self._registration.hostname,
             "role": self._registration.role,
             "groups": self._registration.groups,
+            "address": self._registration.address,
         }
         self._client.put(
             f"/hanix/v1/nodes/{self._registration.node_id}/identity",

@@ -8,6 +8,8 @@ import shutil
 import socket
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -18,6 +20,7 @@ from dbus_next.constants import BusType
 from hanix.agent import NodeHeartbeat, NodeRegistration
 from hanix.etcd import EtcdClient, EtcdEndpoint
 from hanix.health import HealthPolicy, ReadinessChecker
+from hanix.ingress import CaddyRouteRenderer
 from hanix.manifest import InstalledManifestReader
 from hanix.resource import ResourceObserver
 from hanix.systemd import DbusSystemdBackend, SystemdAdapter
@@ -38,6 +41,7 @@ class AgentDaemon:
                 arguments.role,
                 tuple(arguments.group),
                 arguments.boot_id,
+                arguments.address,
             ),
         )
         self._interval = arguments.interval
@@ -61,6 +65,7 @@ class AgentDaemon:
         while True:
             self._publish_observations()
             asyncio.run(self._reconcile_applications())
+            self._sync_caddy_routes()
             time.sleep(self._interval)
             self._heartbeat.heartbeat()
 
@@ -70,6 +75,46 @@ class AgentDaemon:
             self._manifest_directory, self._hostname, self._system_revision()
         )
         self._client.put(f"/hanix/v1/installed/{self._node_id}", manifest.serialize())
+
+    def _sync_caddy_routes(self) -> None:
+        """Apply the controller's leased route projection to local Caddy."""
+        raw = self._client.get("/hanix/v1/routes/current")
+        try:
+            routes = json.loads(raw) if raw else {"routes": []}
+        except json.JSONDecodeError:
+            return
+        entries = routes.get("routes") if isinstance(routes, dict) else None
+        if not isinstance(entries, list):
+            return
+        current = [
+            entry
+            for entry in entries
+            if isinstance(entry, dict)
+            and isinstance(entry.get("expiresAt"), (int, float))
+            and entry["expiresAt"] > time.time()
+        ]
+        base = "http://127.0.0.1:2019"
+        try:
+            with urllib.request.urlopen(f"{base}/config/", timeout=2) as response:
+                config = json.load(response)
+            server = config["apps"]["http"]["servers"]["srv0"]
+            existing = server.get("routes", [])
+            if not isinstance(existing, list):
+                return
+            updated = CaddyRouteRenderer.render(current, existing)
+            if updated == existing:
+                return
+            server["routes"] = updated
+            request = urllib.request.Request(
+                f"{base}/load",
+                data=json.dumps(config).encode(),
+                headers={"content-type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=2):
+                return
+        except (OSError, urllib.error.URLError, json.JSONDecodeError):
+            return
 
     async def _reconcile_applications(self) -> None:
         """Reconcile every installed application against its current assignment."""

@@ -1,6 +1,9 @@
 """Ingress route projection from verified endpoint publications."""
 
+import ipaddress
+import re
 from dataclasses import dataclass
+from typing import Any
 
 from hanix.endpoint import PublishedEndpoint
 
@@ -49,3 +52,52 @@ class IngressRouteTable:
     def resolve(self, instance: str) -> IngressRoute | None:
         """Return the current route or no route for an unhealthy endpoint."""
         return self._routes.get(instance)
+
+
+class CaddyRouteRenderer:
+    """Render the current verified route set for Caddy's local admin API."""
+
+    @staticmethod
+    def render(
+        routes: list[dict[str, Any]], existing: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Replace only HaNix routes and retain unrelated Caddy configuration."""
+        retained = [
+            route
+            for route in existing
+            if not str(route.get("@id", "")).startswith("hanix-registry-")
+        ]
+        generated = []
+        for route in routes:
+            instance = route.get("instanceId")
+            domain = route.get("domain")
+            address = route.get("address")
+            port = route.get("port")
+            if (
+                not isinstance(instance, str)
+                or re.fullmatch(r"[a-z][a-z0-9-]*", instance) is None
+                or not isinstance(domain, str)
+                or re.fullmatch(r"[A-Za-z0-9.-]+", domain) is None
+                or not isinstance(address, str)
+                or not isinstance(port, int)
+                or not 1 <= port <= 65535
+            ):
+                continue
+            try:
+                target = f"{ipaddress.ip_address(address).compressed}:{port}"
+            except ValueError:
+                continue
+            generated.append(
+                {
+                    "@id": f"hanix-registry-{instance}",
+                    "match": [{"host": [domain]}],
+                    "handle": [
+                        {
+                            "handler": "reverse_proxy",
+                            "upstreams": [{"dial": target}],
+                        }
+                    ],
+                    "terminal": True,
+                }
+            )
+        return generated + retained

@@ -45,11 +45,14 @@ class TestNodeHeartbeat:
         client = FakeClient()
         heartbeat = NodeHeartbeat(
             client,
-            NodeRegistration("node-a", "host-a", "slave", ("workers",), "boot-1"),
+            NodeRegistration(
+                "node-a", "host-a", "slave", ("workers",), "boot-1", "192.0.2.7"
+            ),
         )
         session_id = heartbeat.register()
         heartbeat.heartbeat()
         assert client.lease.refreshes == 1
         assert client.writes[0][0].endswith("/identity")
+        assert '"address": "192.0.2.7"' in client.writes[0][1]
         assert client.writes[1][0].endswith(f"/session/{session_id}")
         assert client.writes[1][2] is client.lease

@@ -119,6 +119,7 @@ class ControllerDaemon:
                 nodes,
                 now,
             )
+        self._publish_routes(applications, nodes, now)
         for key, value in self._client.get_prefix("/hanix/v1/assignments/"):
             instance = key.rsplit("/", 1)[1]
             if instance not in applications:
@@ -131,6 +132,88 @@ class ControllerDaemon:
                     and assignment.get("desiredState") != "revoking"
                 ):
                     self._revoke(instance, value, assignment, "disabled", now)
+
+    def _publish_routes(
+        self,
+        applications: dict[str, dict[str, object]],
+        records: tuple[tuple[str, bytes], ...],
+        now: float,
+    ) -> None:
+        """Publish only fresh, ready owners whose desired contract serves a VIP."""
+        decoded: dict[str, dict[str, object]] = {}
+        for key, raw in records:
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                decoded[key] = value
+        routes = []
+        for instance, app in applications.items():
+            web = app.get("web")
+            if (
+                not isinstance(web, dict)
+                or not web.get("enable")
+                or not web.get("serveVip")
+            ):
+                continue
+            domain = web.get("domain")
+            port = app.get("port")
+            assignment_raw = self._client.get(f"/hanix/v1/assignments/{instance}")
+            if (
+                not isinstance(domain, str)
+                or not isinstance(port, int)
+                or not assignment_raw
+            ):
+                continue
+            try:
+                assignment = json.loads(assignment_raw)
+            except json.JSONDecodeError:
+                continue
+            if (
+                not isinstance(assignment, dict)
+                or assignment.get("desiredState") != "running"
+            ):
+                continue
+            node = assignment.get("node_id")
+            if not isinstance(node, str):
+                continue
+            observation = decoded.get(f"/hanix/v1/nodes/{node}/apps/{instance}")
+            identity = decoded.get(f"/hanix/v1/nodes/{node}/identity")
+            if not observation or not identity:
+                continue
+            observed_at = observation.get("observedAt")
+            if not (
+                observation.get("status") == "healthy"
+                and observation.get("ready") is True
+                and observation.get("sessionId") == assignment.get("session_id")
+                and observation.get("generation") == assignment.get("generation")
+                and observation.get("specDigest") == assignment.get("specDigest")
+                and isinstance(observed_at, (int, float))
+                and now - observed_at <= self._interval * 3
+                and isinstance(assignment.get("expiresAt"), (int, float))
+                and assignment["expiresAt"] > now
+            ):
+                continue
+            address = identity.get("address")
+            if not isinstance(address, str) or not address:
+                continue
+            routes.append(
+                {
+                    "instanceId": instance,
+                    "domain": domain,
+                    "port": port,
+                    "protocol": "http",
+                    "sso": app.get("sso", {}),
+                    "nodeId": node,
+                    "address": address,
+                    "generation": assignment["generation"],
+                    "specDigest": assignment["specDigest"],
+                    "expiresAt": assignment["expiresAt"],
+                }
+            )
+        payload = json.dumps({"observedAt": now, "routes": routes}, sort_keys=True)
+        self._client.put("/hanix/v1/routes/current", payload, lease=self._leader.lease)
 
     def _reconcile_application(
         self,
