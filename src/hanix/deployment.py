@@ -162,10 +162,7 @@ class RemoteSourceResolver:
     def resolve(self, request: RemoteSourceRequest) -> RemoteSourceResult:
         """Fetch source metadata without creating a persistent fleet checkout."""
         self._validate(request)
-        reference = (
-            f"{request.remote}?rev={request.revision}"
-            f"#nixosConfigurations.{request.hostname}"
-        )
+        reference = f"{request.remote}?rev={request.revision}"
         metadata = self._runner.run(
             (
                 "nix",

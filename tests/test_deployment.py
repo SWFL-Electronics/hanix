@@ -78,6 +78,7 @@ class TestRemoteSourceResolver:
             )
         )
         assert "?rev=" + "a" * 40 in result.flake_reference
+        assert "#" not in result.flake_reference
         assert "/run/secrets/fleet-read" not in result.metadata
         assert runner.calls[0][:4] == ("nix", "flake", "metadata", "--json")
 
