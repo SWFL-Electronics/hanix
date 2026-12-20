@@ -1,7 +1,10 @@
 """Immutable remote target-system prebuild boundaries."""
 
 import json
+import os
 import re
+import shlex
+import subprocess
 from dataclasses import dataclass
 from typing import Protocol, cast
 
@@ -15,6 +18,37 @@ class BuildRunner(Protocol):
 
     def run(self, arguments: tuple[str, ...]) -> str:
         """Run a bounded Nix command and return standard output."""
+
+
+class ProcessRunner:
+    """Run bounded deployment commands without exposing command diagnostics."""
+
+    def run(self, arguments: tuple[str, ...]) -> str:
+        """Run one command and return output, hiding potentially sensitive errors."""
+        try:
+            environment = os.environ.copy()
+            environment["NIX_SSHOPTS"] = " ".join(
+                filter(
+                    None,
+                    (
+                        environment.get("NIX_SSHOPTS"),
+                        "-oBatchMode=yes -oStrictHostKeyChecking=yes",
+                    ),
+                )
+            )
+            result = subprocess.run(
+                arguments,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=3600,
+                env=environment,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise PrebuildError(
+                f"deployment command failed: {' '.join(arguments[:2])}"
+            ) from error
+        return result.stdout
 
 
 @dataclass(frozen=True)
@@ -139,6 +173,7 @@ class RemoteSourceResolver:
                 "metadata",
                 "--json",
                 "--no-write-lock-file",
+                "--no-update-lock-file",
                 reference,
             )
         )
@@ -285,6 +320,7 @@ class StageBuilder:
                 "--no-link",
                 "--print-out-paths",
                 "--no-write-lock-file",
+                "--no-update-lock-file",
                 "--timeout",
                 str(request.timeout_seconds),
                 request.flake_reference,
@@ -293,6 +329,13 @@ class StageBuilder:
         system_path = next((line for line in output.splitlines() if line), "")
         if not system_path.startswith("/nix/store/"):
             raise PrebuildError("stage build did not return a store path")
+        self._runner.run(
+            (
+                "mkdir",
+                "-p",
+                request.gc_root.rsplit("/", maxsplit=1)[0],
+            )
+        )
         self._runner.run(
             (
                 "nix-store",
@@ -309,8 +352,13 @@ class StageBuilder:
         """Reject mutable references, unsafe roots, and unbounded durations."""
         if "?rev=" not in request.flake_reference:
             raise PrebuildError("stage build requires a revision-pinned reference")
-        if not request.gc_root.startswith("/run/hanix/"):
-            raise PrebuildError("stage GC root must be in the runtime directory")
+        if (
+            not request.gc_root.startswith("/")
+            or "/../" in request.gc_root
+            or request.gc_root.startswith("/nix/store/")
+            or "\n" in request.gc_root
+        ):
+            raise PrebuildError("stage GC root must be a safe absolute path")
         if request.timeout_seconds < 1 or request.timeout_seconds > 3600:
             raise PrebuildError(
                 "stage timeout must be bounded between 1 and 3600 seconds"
@@ -318,48 +366,92 @@ class StageBuilder:
 
 
 @dataclass(frozen=True)
-class ActivationRequest:
-    """Describe an authorized activation of a retained system closure."""
+class RemoteActivationRequest:
+    """Describe a generation-checked remote system activation."""
 
+    target: str
+    user: str
     staged_system: str
     previous_system: str
     authorized: bool
 
 
-@dataclass(frozen=True)
-class ActivationResult:
-    """Record the active and rollback system paths."""
+class RemoteActivationManager:
+    """Copy and activate one exact system over verified, noninteractive SSH."""
 
-    active_system: str
-    rollback_system: str
-
-
-class ActivationManager:
-    """Activate one exact staged system and preserve its known-good predecessor."""
+    _target = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
+    _user = re.compile(r"^[a-z_][a-z0-9_-]*$")
+    _system = re.compile(r"^/nix/store/[a-z0-9]{32}-[A-Za-z0-9._+-]+$")
 
     def __init__(self, runner: BuildRunner) -> None:
-        """Store the injected activation command runner."""
+        """Store the injected command boundary."""
         self._runner = runner
 
-    def activate(self, request: ActivationRequest) -> ActivationResult:
-        """Switch to the staged closure only after explicit authorization."""
+    def activate(self, request: RemoteActivationRequest) -> str:
+        """Copy, switch, verify and recover the exact target generation."""
         self._validate(request)
-        self._runner.run(
-            (f"{request.staged_system}/bin/switch-to-configuration", "switch")
+        destination = f"ssh://{request.user}@{request.target}"
+        current = self._remote(request, "readlink -f /run/current-system").strip()
+        if current != request.previous_system:
+            raise PrebuildError("target system changed after the deployment plan")
+        self._runner.run(("nix", "copy", "--to", destination, request.staged_system))
+        switch = f"{request.staged_system}/bin/switch-to-configuration"
+        try:
+            self._remote(
+                request,
+                f"sudo -n {shlex.quote(switch)} switch",
+            )
+            active = self._remote(request, "readlink -f /run/current-system").strip()
+            if active != request.staged_system:
+                raise PrebuildError("target did not activate the requested generation")
+        except PrebuildError:
+            rollback = request.previous_system + "/bin/switch-to-configuration"
+            self._remote(
+                request,
+                f"sudo -n {shlex.quote(rollback)} switch",
+            )
+            raise
+        return active
+
+    def rollback(self, request: RemoteActivationRequest) -> str:
+        """Restore the recorded previous system only from the expected target."""
+        self._validate(request)
+        current = self._remote(request, "readlink -f /run/current-system").strip()
+        if current != request.staged_system:
+            raise PrebuildError("target no longer runs the recorded generation")
+        rollback = request.previous_system + "/bin/switch-to-configuration"
+        self._remote(request, f"sudo -n {shlex.quote(rollback)} switch")
+        active = self._remote(request, "readlink -f /run/current-system").strip()
+        if active != request.previous_system:
+            raise PrebuildError("target did not restore the previous generation")
+        return active
+
+    def current_system(self, request: RemoteActivationRequest) -> str:
+        """Read the exact active generation over strict, noninteractive SSH."""
+        self._validate(request)
+        return self._remote(request, "readlink -f /run/current-system").strip()
+
+    def _remote(self, request: RemoteActivationRequest, command: str) -> str:
+        """Run one bounded remote command with strict SSH host verification."""
+        return self._runner.run(
+            (
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                f"{request.user}@{request.target}",
+                command,
+            )
         )
-        return ActivationResult(request.staged_system, request.previous_system)
 
-    def rollback(self, system_path: str) -> None:
-        """Switch back to the retained known-good system closure."""
-        if not system_path.startswith("/nix/store/"):
-            raise PrebuildError("rollback requires a retained Nix store system")
-        self._runner.run((f"{system_path}/bin/switch-to-configuration", "switch"))
-
-    def _validate(self, request: ActivationRequest) -> None:
-        """Reject unauthorized or non-store activation paths."""
+    def _validate(self, request: RemoteActivationRequest) -> None:
+        """Reject untrusted targets, paths, users, and missing approval."""
         if not request.authorized:
             raise PrebuildError("activation requires explicit authorization")
-        if not request.staged_system.startswith("/nix/store/"):
-            raise PrebuildError("activation requires a staged Nix store system")
-        if not request.previous_system.startswith("/nix/store/"):
-            raise PrebuildError("activation requires a retained previous system")
+        if not self._target.fullmatch(request.target):
+            raise PrebuildError("target is not a valid SSH host")
+        if not self._user.fullmatch(request.user):
+            raise PrebuildError("SSH user is invalid")
+        if not self._system.fullmatch(request.staged_system):
+            raise PrebuildError("activation requires a valid staged system path")
+        if not self._system.fullmatch(request.previous_system):
+            raise PrebuildError("activation requires a valid previous system path")

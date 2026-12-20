@@ -1,5 +1,7 @@
 """Tests for deployment state and crash reconciliation."""
 
+from pathlib import Path
+
 import pytest
 
 from hanix.operation import (
@@ -7,6 +9,7 @@ from hanix.operation import (
     DeploymentStateMachine,
     EtcdOperationStore,
     OperationError,
+    SqliteOperationStore,
 )
 
 
@@ -74,6 +77,28 @@ class TestDeploymentStateMachine:
         machine.transition("op-1", "activating", "t4")
         assert machine.reconcile("op-1", "/nix/store/new", "t5").state == "succeeded"
 
+    def test_reconciles_interrupted_activation_and_rollback(self) -> None:
+        """Use the observed remote system to resolve an interrupted command."""
+        store = MemoryOperationStore()
+        machine = DeploymentStateMachine(store)
+        operation = self._operation()
+        machine.create(operation)
+        machine.transition("op-1", "validating", "t1")
+        machine.transition("op-1", "building", "t2")
+        machine.transition("op-1", "staged", "t3")
+        machine.transition("op-1", "activating", "t4")
+        machine.transition("op-1", "interrupted", "t5", "ssh failed")
+        assert machine.reconcile("op-1", "/nix/store/new", "t6").state == "succeeded"
+
+        store.operations["op-1"] = DeploymentOperation(
+            **{
+                **store.operations["op-1"].__dict__,
+                "state": "interrupted",
+                "error": "rollback did not verify; inspect target state",
+            }
+        )
+        assert machine.reconcile("op-1", "/nix/store/old", "t7").state == "rolled_back"
+
     def test_cancellation_and_invalid_duplicate_are_rejected(self) -> None:
         """Cancel queued work and reject conflicting reuse of its ID."""
         store = MemoryOperationStore()
@@ -93,3 +118,16 @@ class TestDeploymentStateMachine:
         operation = self._operation()
         store.save(operation)
         assert store.get("op-1") == operation
+
+    def test_sqlite_operation_store_persists_private_status(
+        self, tmp_path: Path
+    ) -> None:
+        """Persist operation status with private file permissions."""
+        path = tmp_path / "state" / "deployments.sqlite"
+        store = SqliteOperationStore(path)
+        operation = self._operation()
+        store.save(operation)
+        assert SqliteOperationStore(path).get("op-1") == operation
+        assert path.stat().st_mode & 0o777 == 0o600
+        with pytest.raises(OperationError):
+            store.get("../outside")

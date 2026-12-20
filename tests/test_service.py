@@ -26,6 +26,7 @@ class FakeDeploymentRunner:
     def __init__(self) -> None:
         """Initialize command capture."""
         self.calls: list[tuple[str, ...]] = []
+        self.active = "/nix/store/" + "b" * 32 + "-old-system"
 
     def run(self, arguments: tuple[str, ...]) -> str:
         """Simulate Git, Nix metadata, build, retention, and activation."""
@@ -35,9 +36,13 @@ class FakeDeploymentRunner:
         if arguments[1] == "flake":
             return '{"locked":{"rev":"' + "a" * 40 + '"}}'
         if arguments[1] == "build":
-            return "/nix/store/staged-system\n"
+            return "/nix/store/" + "a" * 32 + "-staged-system\n"
         if arguments[0] == "nix" and arguments[1] == "eval":
             return '{"schemaVersion":1,"nodes":[]}'
+        if arguments[0] == "ssh" and arguments[-1].startswith("readlink"):
+            return self.active
+        if arguments[0] == "ssh" and "switch-to-configuration" in arguments[-1]:
+            self.active = "/nix/store/" + "a" * 32 + "-staged-system"
         return ""
 
 
@@ -65,7 +70,8 @@ class TestDeploymentService:
                 "https://example/fleet.git",
                 "a" * 40,
                 "node-a",
-                "/nix/store/base",
+                "/nix/store/" + "b" * 32 + "-old-system",
+                "node-a",
                 "/run/hanix/op-1",
             ),
             True,
@@ -77,14 +83,15 @@ class TestDeploymentService:
                 "https://example/fleet.git",
                 "b" * 40,
                 "node-a",
-                first.closure or "/nix/store/base",
+                first.closure or "/nix/store/" + "b" * 32 + "-old-system",
+                "node-a",
                 "/run/hanix/op-2",
             ),
             True,
             "t2",
         )
-        assert first.state == "verifying"
-        assert second.previous_generation == "/nix/store/staged-system"
+        assert first.state == "succeeded"
+        assert second.previous_generation == "/nix/store/" + "a" * 32 + "-staged-system"
         assert not any(
             "checkout" in argument for call in runner.calls for argument in call
         )
@@ -100,7 +107,8 @@ class TestDeploymentService:
                     "https://example/fleet.git",
                     "a" * 40,
                     "node-a",
-                    "/nix/store/base",
+                    "/nix/store/" + "b" * 32 + "-old-system",
+                    "node-a",
                     "/run/hanix/op-fail",
                 ),
                 True,
@@ -113,5 +121,5 @@ class TestDeploymentService:
         operation = store.get("op-fail")
         assert operation is not None
         assert operation.state == "failed"
-        assert operation.previous_generation == "/nix/store/base"
+        assert operation.previous_generation == "/nix/store/" + "b" * 32 + "-old-system"
         assert operation.closure is None

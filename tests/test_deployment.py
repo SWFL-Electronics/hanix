@@ -3,10 +3,10 @@
 import pytest
 
 from hanix.deployment import (
-    ActivationManager,
-    ActivationRequest,
     PrebuildError,
     PrebuildRequest,
+    RemoteActivationManager,
+    RemoteActivationRequest,
     RemotePrebuilder,
     RemoteSourceRequest,
     RemoteSourceResolver,
@@ -155,7 +155,7 @@ class TestStageBuilder:
         assert result.status == "staged"
         assert result.system_path.startswith("/nix/store/")
         assert runner.calls[0][0:2] == ("nix", "build")
-        assert runner.calls[1][0:3] == ("nix-store", "--add-root", "/run/hanix/gc-root")
+        assert runner.calls[2][0:3] == ("nix-store", "--add-root", "/run/hanix/gc-root")
 
     def test_rejects_unpinned_or_unbounded_build(self) -> None:
         """Reject builds that cannot be safely retained or bounded."""
@@ -166,26 +166,74 @@ class TestStageBuilder:
             )
 
 
-class TestActivationManager:
-    """Check exact activation and retained rollback behavior."""
+class RemoteRunner:
+    """Simulate a remote system with a controlled current generation."""
 
-    def test_activates_exact_system_and_can_roll_back(self) -> None:
-        """Switch to a staged system and retain the previous generation."""
-        runner = FakeBuildRunner()
-        manager = ActivationManager(runner)
-        result = manager.activate(
-            ActivationRequest("/nix/store/new-system", "/nix/store/old-system", True)
-        )
-        manager.rollback(result.rollback_system)
-        assert result.active_system == "/nix/store/new-system"
-        assert runner.calls[-1] == (
-            "/nix/store/old-system/bin/switch-to-configuration",
-            "switch",
-        )
+    def __init__(self) -> None:
+        """Initialize command capture and active generation."""
+        self.calls: list[tuple[str, ...]] = []
+        self.active = "/nix/store/" + "b" * 32 + "-old-system"
 
-    def test_rejects_unauthorized_activation(self) -> None:
-        """Refuse activation before invoking the system switch command."""
-        with pytest.raises(PrebuildError):
-            ActivationManager(FakeBuildRunner()).activate(
-                ActivationRequest("/nix/store/new", "/nix/store/old", False)
+    def run(self, arguments: tuple[str, ...]) -> str:
+        """Capture remote operations and apply the synthetic system switch."""
+        self.calls.append(arguments)
+        if arguments[0] == "ssh" and "switch-to-configuration" in arguments[-1]:
+            digest = "b" if "b" * 32 in arguments[-1] else "a"
+            name = "old-system" if digest == "b" else "new-system"
+            self.active = "/nix/store/" + digest * 32 + "-" + name
+        if arguments[0] == "ssh" and arguments[-1].startswith("readlink"):
+            return self.active
+        return ""
+
+
+class TestRemoteActivationManager:
+    """Check immutable copy, strict SSH, generation guard, and activation."""
+
+    def test_copies_and_verifies_exact_remote_generation(self) -> None:
+        """Activate only from the expected previous generation."""
+        runner = RemoteRunner()
+        target = "/nix/store/" + "a" * 32 + "-new-system"
+        previous = "/nix/store/" + "b" * 32 + "-old-system"
+        active = RemoteActivationManager(runner).activate(
+            RemoteActivationRequest("192.0.2.11", "moss", target, previous, True)
+        )
+        assert active == target
+        assert runner.calls[1] == (
+            "nix",
+            "copy",
+            "--to",
+            "ssh://moss@192.0.2.11",
+            target,
+        )
+        assert runner.calls[0][1:3] == ("-o", "BatchMode=yes")
+
+    def test_rejects_changed_generation_before_activation(self) -> None:
+        """Prevent a stale plan from replacing a different active system."""
+        runner = RemoteRunner()
+        with pytest.raises(PrebuildError, match="changed"):
+            RemoteActivationManager(runner).activate(
+                RemoteActivationRequest(
+                    "192.0.2.11",
+                    "moss",
+                    "/nix/store/" + "a" * 32 + "-new-system",
+                    "/nix/store/" + "c" * 32 + "-other-system",
+                    True,
+                )
             )
+        assert not any("switch-to-configuration" in call[-1] for call in runner.calls)
+
+    def test_rolls_back_only_the_recorded_active_generation(self) -> None:
+        """Restore and verify the retained prior generation."""
+        runner = RemoteRunner()
+        runner.active = "/nix/store/" + "a" * 32 + "-new-system"
+        request = RemoteActivationRequest(
+            "192.0.2.11",
+            "moss",
+            "/nix/store/" + "a" * 32 + "-new-system",
+            "/nix/store/" + "b" * 32 + "-old-system",
+            True,
+        )
+        assert (
+            RemoteActivationManager(runner).rollback(request) == request.previous_system
+        )
+        assert runner.calls[-1][0] == "ssh"
