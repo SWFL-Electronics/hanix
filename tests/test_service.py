@@ -56,6 +56,34 @@ class FailingDeploymentRunner(FakeDeploymentRunner):
         return super().run(arguments)
 
 
+class RecordingMaintenance:
+    """Record the drain boundary relative to remote generation preflight."""
+
+    def __init__(self, runner: FakeDeploymentRunner) -> None:
+        """Store the command trace inspected when the drain begins."""
+        self.runner = runner
+        self.events: list[str] = []
+
+    def begin(self, node_id: str):
+        """Begin only after strict SSH has read the current generation."""
+        assert any(
+            call[-1] == "readlink -f /run/current-system" for call in self.runner.calls
+        )
+        assert not any(
+            "switch-to-configuration" in call[-1] for call in self.runner.calls
+        )
+        self.events.append(f"begin:{node_id}")
+        return object()
+
+    def wait(self, request) -> None:
+        """Record that release proof completed before activation."""
+        self.events.append("wait")
+
+    def finish(self, request) -> None:
+        """Record the completed maintenance lifecycle."""
+        self.events.append("finish")
+
+
 class TestDeploymentService:
     """Check two approved revisions can be staged and activated independently."""
 
@@ -123,3 +151,24 @@ class TestDeploymentService:
         assert operation.state == "failed"
         assert operation.previous_generation == "/nix/store/" + "b" * 32 + "-old-system"
         assert operation.closure is None
+
+    def test_preflights_before_drain_and_activates_after_release(self) -> None:
+        """Verify SSH identity and generation before excluding a node."""
+        runner = FakeDeploymentRunner()
+        maintenance = RecordingMaintenance(runner)
+        service = DeploymentService(runner, MemoryStore(), maintenance)  # type: ignore[arg-type]
+        result = service.apply(
+            DeploymentInputs(
+                "op-drain",
+                "https://example/fleet.git",
+                "a" * 40,
+                "node-a",
+                "/nix/store/" + "b" * 32 + "-old-system",
+                "node-a",
+                "/run/hanix/op-drain",
+            ),
+            True,
+            "t1",
+        )
+        assert result.state == "succeeded"
+        assert maintenance.events == ["begin:node-a", "wait", "finish"]

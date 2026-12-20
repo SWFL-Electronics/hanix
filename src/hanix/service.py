@@ -121,19 +121,24 @@ class DeploymentService:
                 updated_at=self._now(),
             )
             self._store.save(operation)
+            activation = RemoteActivationManager(self._runner)
+            activation_request = RemoteActivationRequest(
+                inputs.target,
+                inputs.user,
+                staged.system_path,
+                inputs.previous_generation,
+                True,
+            )
+            if (
+                activation.current_system(activation_request)
+                != inputs.previous_generation
+            ):
+                raise OperationError("target system changed after the deployment plan")
             if self._maintenance is not None:
                 drain = self._maintenance.begin(inputs.node)
                 self._maintenance.wait(drain)
             self._operations.transition(inputs.operation_id, "activating", self._now())
-            RemoteActivationManager(self._runner).activate(
-                RemoteActivationRequest(
-                    inputs.target,
-                    inputs.user,
-                    staged.system_path,
-                    inputs.previous_generation,
-                    True,
-                )
-            )
+            activation.activate(activation_request)
             self._operations.transition(inputs.operation_id, "verifying", self._now())
             return self._operations.transition(
                 inputs.operation_id, "succeeded", self._now()
