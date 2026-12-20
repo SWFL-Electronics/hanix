@@ -9,6 +9,7 @@ from hanix.maintenance import (
     MaintenanceError,
     MaintenanceGuard,
     NodeDrainCoordinator,
+    RemoteNodeFencer,
 )
 
 
@@ -32,6 +33,7 @@ class DrainClient:
             ).encode(),
         }
         self.lease: object | None = None
+        self.remove_assignment_after_release = False
 
     def get(self, key: str) -> bytes | None:
         """Read one synthetic runtime record."""
@@ -49,6 +51,8 @@ class DrainClient:
         """Record a value and its lease boundary."""
         self.values[key] = value.encode()
         self.lease = lease
+        if self.remove_assignment_after_release and "/apps/" in key:
+            self.values.pop("/hanix/v1/assignments/web", None)
 
     def grant_lease(self, ttl: int) -> object:
         """Return a stable lease marker for the requested lifetime."""
@@ -59,6 +63,44 @@ class DrainClient:
         """Remove keys attached to the released synthetic lease."""
         assert lease == "drain-lease"
         self.values.pop("/hanix/v1/maintenance/nodes/slave-a", None)
+
+
+class FakeFencer:
+    """Verify and stop synthetic legacy units at the remote command boundary."""
+
+    def __init__(self, safe: bool = True) -> None:
+        """Store the state returned by remote inspection and stop operations."""
+        self.safe = safe
+        self.stopped: list[tuple[str, ...]] = []
+
+    def verify_inactive(self, target: str, user: str, units: tuple[str, ...]) -> bool:
+        """Return a deterministic unit-state result."""
+        return self.safe
+
+    def stop_legacy(self, target: str, user: str, units: tuple[str, ...]) -> bool:
+        """Record the unit set and report whether fencing completed."""
+        self.stopped.append(units)
+        return self.safe
+
+
+class FencerRunner:
+    """Capture SSH arguments and return inactive systemd properties."""
+
+    def __init__(self) -> None:
+        """Initialize command trace."""
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(self, arguments: tuple[str, ...]) -> str:
+        """Return deterministic systemd state for every remote query."""
+        self.calls.append(arguments)
+        if arguments[-1].startswith("systemctl show"):
+            if "hanix-agent.service" in arguments[-1]:
+                return "ActiveState=inactive\n"
+            return (
+                "ActiveState=inactive\nWantedBy=\nRequiredBy=\n"
+                "Triggers=\nTriggeredBy=\n"
+            )
+        return ""
 
 
 class TestMaintenanceGuard:
@@ -121,3 +163,72 @@ class TestNodeDrainCoordinator:
         with pytest.raises(MaintenanceError, match="timed out"):
             coordinator.wait(request)
         coordinator.finish(request)
+
+    def test_idle_legacy_node_requires_remote_inactive_check(self) -> None:
+        """Allow first upgrade only when old units have no active links."""
+        client = DrainClient()
+        client.values.pop("/hanix/v1/installed/slave-a")
+        fencer = FakeFencer()
+        coordinator = NodeDrainCoordinator(client, fencer, timeout=0.1)
+        request = coordinator.begin("slave-a", "192.0.2.11", "moss", ("web.service",))
+        assert request.legacy_idle
+        coordinator.wait(request)
+        assert request.units == ("web.service",)
+        coordinator.finish(request)
+
+    def test_active_or_linked_legacy_unit_blocks_first_upgrade(self) -> None:
+        """Fail closed when legacy systemd state cannot prove the unit idle."""
+        client = DrainClient()
+        client.values.pop("/hanix/v1/installed/slave-a")
+        with pytest.raises(MaintenanceError, match="active or linked"):
+            NodeDrainCoordinator(client, FakeFencer(False)).begin(
+                "slave-a", "192.0.2.11", "moss", ("web.service",)
+            )
+
+    def test_legacy_owner_is_fenced_after_controller_revokes_it(self) -> None:
+        """Publish matching release proof only after strict remote fencing."""
+        client = DrainClient()
+        client.values.pop("/hanix/v1/installed/slave-a")
+        client.values["/hanix/v1/assignments/web"] = json.dumps(
+            {
+                "instance": "web",
+                "node_id": "slave-a",
+                "unit": "web.service",
+                "session_id": "boot-a",
+                "generation": 7,
+            }
+        ).encode()
+        client.remove_assignment_after_release = True
+        fencer = FakeFencer()
+        coordinator = NodeDrainCoordinator(client, fencer, timeout=0.1)
+        request = coordinator.begin("slave-a", "192.0.2.11", "moss", ("web.service",))
+        client.values["/hanix/v1/assignments/web"] = json.dumps(
+            {
+                "instance": "web",
+                "node_id": "slave-a",
+                "unit": "web.service",
+                "session_id": "boot-a",
+                "generation": 7,
+                "desiredState": "revoking",
+            }
+        ).encode()
+        coordinator.wait(request)
+        assert fencer.stopped == [("web.service",)]
+        proof = json.loads(client.values["/hanix/v1/nodes/slave-a/apps/web"])
+        assert proof["released"] is True
+        assert proof["generation"] == 7
+        coordinator.finish(request)
+
+
+class TestRemoteNodeFencer:
+    """Enforce strict SSH and inspect only systemd activation facts."""
+
+    def test_stop_uses_verified_ssh_and_checks_agent_and_unit(self) -> None:
+        """Stop a legacy app and agent only with explicit host verification."""
+        runner = FencerRunner()
+        fencer = RemoteNodeFencer(runner)
+        assert fencer.stop_legacy("192.0.2.11", "moss", ("web.service",))
+        assert len(runner.calls) == 4
+        assert all("StrictHostKeyChecking=yes" in call for call in runner.calls)
+        assert "systemctl stop web.service" in runner.calls[0][-1]
+        assert "systemctl stop hanix-agent.service" in runner.calls[1][-1]

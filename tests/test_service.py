@@ -65,7 +65,7 @@ class RecordingMaintenance:
         self.events: list[str] = []
         self.fail_drain = False
 
-    def begin(self, node_id: str):
+    def begin(self, node_id: str, target: str, user: str, units: tuple[str, ...]):
         """Begin only after strict SSH has read the current generation."""
         assert any(
             call[-1] == "readlink -f /run/current-system" for call in self.runner.calls
@@ -73,7 +73,7 @@ class RecordingMaintenance:
         assert not any(
             "switch-to-configuration" in call[-1] for call in self.runner.calls
         )
-        self.events.append(f"begin:{node_id}")
+        self.events.append(f"begin:{node_id}:{target}:{user}:{','.join(units)}")
         return object()
 
     def wait(self, request) -> None:
@@ -174,7 +174,7 @@ class TestDeploymentService:
             "t1",
         )
         assert result.state == "succeeded"
-        assert maintenance.events == ["begin:node-a", "wait", "finish"]
+        assert maintenance.events == ["begin:node-a:node-a:moss:", "wait", "finish"]
 
     def test_failed_drain_records_failure_without_activation(self) -> None:
         """Persist a release-proof failure and keep the prior generation."""
@@ -206,4 +206,4 @@ class TestDeploymentService:
         assert operation.state == "failed"
         assert operation.error == "installed node manifest is unavailable"
         assert not any("switch-to-configuration" in call[-1] for call in runner.calls)
-        assert maintenance.events == ["begin:node-a", "wait", "finish"]
+        assert maintenance.events == ["begin:node-a:node-a:moss:", "wait", "finish"]

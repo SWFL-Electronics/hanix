@@ -2,6 +2,7 @@
 
 import json
 import re
+import shlex
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
@@ -26,6 +27,13 @@ class MaintenanceClient(Protocol):
         """Remove an expiring maintenance lease."""
 
 
+class MaintenanceRunner(Protocol):
+    """Define the strict remote command boundary for legacy node fencing."""
+
+    def run(self, arguments: tuple[str, ...]) -> str:
+        """Run one bounded command against a verified node."""
+
+
 class MaintenanceError(RuntimeError):
     """Identify a drain that cannot be proven safe."""
 
@@ -37,6 +45,10 @@ class DrainRequest:
     node_id: str
     units: tuple[str, ...]
     lease: Any | None
+    target: str = ""
+    user: str = "moss"
+    legacy_assignments: tuple[dict[str, object], ...] = ()
+    legacy_idle: bool = False
 
 
 @dataclass(frozen=True)
@@ -45,6 +57,89 @@ class MaintenanceDecision:
 
     action: str
     reason: str
+
+
+class RemoteNodeFencer:
+    """Inspect and stop legacy workloads over strict, noninteractive SSH."""
+
+    _target = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
+    _user = re.compile(r"^[a-z_][a-z0-9_-]*$")
+    _unit = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@_.:-]*\.service$")
+
+    def __init__(self, runner: MaintenanceRunner) -> None:
+        """Store the injected command boundary."""
+        self._runner = runner
+
+    def verify_inactive(self, target: str, user: str, units: tuple[str, ...]) -> bool:
+        """Require units to be inactive and without activation relationships."""
+        self._validate(target, user, units)
+        for unit in units:
+            output = self._remote(
+                target,
+                user,
+                f"systemctl show --no-pager {shlex.quote(unit)} "
+                "-p ActiveState -p WantedBy -p RequiredBy -p Triggers -p TriggeredBy",
+            )
+            fields = dict(
+                line.split("=", 1) for line in output.splitlines() if "=" in line
+            )
+            if fields.get("ActiveState") not in {"inactive", "dead", "failed"}:
+                return False
+            if any(
+                fields.get(name, "")
+                for name in ("WantedBy", "RequiredBy", "Triggers", "TriggeredBy")
+            ):
+                return False
+        return True
+
+    def stop_legacy(self, target: str, user: str, units: tuple[str, ...]) -> bool:
+        """Stop legacy units and agent, then verify every process is inactive."""
+        self._validate(target, user, units)
+        for unit in units:
+            self._remote(
+                target,
+                user,
+                "sudo -n /run/current-system/sw/bin/systemctl stop "
+                f"{shlex.quote(unit)}",
+            )
+        self._remote(
+            target,
+            user,
+            "sudo -n /run/current-system/sw/bin/systemctl stop hanix-agent.service",
+        )
+        return self.verify_inactive(target, user, units) and self._agent_inactive(
+            target, user
+        )
+
+    def _agent_inactive(self, target: str, user: str) -> bool:
+        """Confirm the legacy agent cannot restart a relinquished workload."""
+        output = self._remote(
+            target,
+            user,
+            "systemctl show --no-pager hanix-agent.service -p ActiveState",
+        )
+        return output.strip() in {"ActiveState=inactive", "ActiveState=failed"}
+
+    def _remote(self, target: str, user: str, command: str) -> str:
+        """Execute one command with strict host-key verification."""
+        return self._runner.run(
+            (
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                f"{user}@{target}",
+                command,
+            )
+        )
+
+    def _validate(self, target: str, user: str, units: tuple[str, ...]) -> None:
+        """Reject untrusted remote identities and malformed unit names."""
+        if not self._target.fullmatch(target) or not self._user.fullmatch(user):
+            raise MaintenanceError("legacy drain target is invalid")
+        if any(not self._unit.fullmatch(unit) for unit in units):
+            raise MaintenanceError("legacy drain unit identity is invalid")
 
 
 class MaintenanceGuard:
@@ -79,6 +174,7 @@ class NodeDrainCoordinator:
     def __init__(
         self,
         client: MaintenanceClient,
+        fencer: RemoteNodeFencer | None = None,
         *,
         timeout: float = 180.0,
         poll_interval: float = 2.0,
@@ -86,54 +182,93 @@ class NodeDrainCoordinator:
     ) -> None:
         """Store the etcd boundary and bounded drain timing policy."""
         self._client = client
+        self._fencer = fencer
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._observation_age = observation_age
 
-    def begin(self, node_id: str) -> DrainRequest:
+    def begin(
+        self,
+        node_id: str,
+        target: str = "",
+        user: str = "moss",
+        target_units: tuple[str, ...] = (),
+    ) -> DrainRequest:
         """Lease a maintenance request after reading the installed app contract."""
         if not self._node_id.fullmatch(node_id):
             raise MaintenanceError("node identity is invalid")
         installed_raw = self._client.get(f"/hanix/v1/installed/{node_id}")
-        if installed_raw is None:
-            raise MaintenanceError("installed node manifest is unavailable")
-        try:
-            manifest = cast(dict[str, object], json.loads(installed_raw))
-        except (json.JSONDecodeError, TypeError) as error:
-            raise MaintenanceError("installed node manifest is invalid") from error
-        applications = manifest.get("applications")
-        if not isinstance(applications, list):
-            raise MaintenanceError("installed node manifest lacks applications")
-        units: set[str] = set()
-        for application in applications:
-            if not isinstance(application, dict) or not isinstance(
-                application.get("units"), list
-            ):
-                raise MaintenanceError("installed application units are invalid")
-            for unit in application["units"]:
-                if not isinstance(unit, str) or not unit.endswith(".service"):
-                    raise MaintenanceError("installed unit identity is invalid")
-                units.add(unit)
-        if not units:
-            return DrainRequest(node_id, (), None)
+        legacy = installed_raw is None
+        if legacy:
+            units = set(target_units)
+        else:
+            assert installed_raw is not None
+            units = self._installed_units(installed_raw)
+        assignments = self._assignments(node_id) if legacy else ()
+        units.update(
+            cast(str, assignment["unit"])
+            for assignment in assignments
+            if isinstance(assignment.get("unit"), str)
+        )
+        if legacy and self._fencer is None and (units or assignments):
+            raise MaintenanceError("legacy node drain verifier is unavailable")
+        if not units and not assignments:
+            return DrainRequest(node_id, (), None, target, user)
         key = f"/hanix/v1/maintenance/nodes/{node_id}"
         if self._client.get(key) is not None:
             raise MaintenanceError("node already has an active maintenance request")
         lease = self._client.grant_lease(7200)
-        self._client.put(
-            key,
-            json.dumps({"state": "draining", "requestedAt": time.time()}),
-            lease=lease,
+        try:
+            self._client.put(
+                key,
+                json.dumps({"state": "draining", "requestedAt": time.time()}),
+                lease=lease,
+            )
+            if legacy and not assignments:
+                if self._assignments(node_id):
+                    raise MaintenanceError("legacy node gained an owner during drain")
+                if (
+                    units
+                    and self._fencer is not None
+                    and not self._fencer.verify_inactive(
+                        target, user, tuple(sorted(units))
+                    )
+                ):
+                    raise MaintenanceError("legacy node has active or linked app units")
+        except Exception:
+            self._client.revoke_lease(lease)
+            raise
+        return DrainRequest(
+            node_id,
+            tuple(sorted(units)),
+            lease,
+            target,
+            user,
+            assignments,
+            legacy and not assignments,
         )
-        return DrainRequest(node_id, tuple(sorted(units)), lease)
 
     def wait(self, request: DrainRequest) -> None:
         """Wait until assignments and all declared units have fresh release proof."""
         if request.lease is None:
             return
         deadline = time.monotonic() + self._timeout
+        if request.legacy_assignments:
+            self._fence_legacy(request, deadline)
         while time.monotonic() < deadline:
-            if self._released(request):
+            if request.legacy_idle:
+                released = not self._assignments(request.node_id) and (
+                    not request.units
+                    or (
+                        self._fencer is not None
+                        and self._fencer.verify_inactive(
+                            request.target, request.user, request.units
+                        )
+                    )
+                )
+            else:
+                released = self._released(request)
+            if released:
                 return
             time.sleep(self._poll_interval)
         raise MaintenanceError("node drain timed out without complete release proof")
@@ -155,6 +290,8 @@ class NodeDrainCoordinator:
                 and assignment.get("node_id") == request.node_id
             ):
                 return False
+        if request.legacy_assignments:
+            return self._legacy_release_proven(request)
         sessions = self._client.get_prefix(
             f"/hanix/v1/nodes/{request.node_id}/session/"
         )
@@ -180,6 +317,147 @@ class NodeDrainCoordinator:
                 and observation.get("activeState") in {"inactive", "dead", "failed"}
                 and observation.get("released") is True
                 and observation.get("sessionId") == session
+                and isinstance(observed_at, (int, float))
+                and time.time() - observed_at <= self._observation_age
+            ):
+                return False
+        return True
+
+    def _installed_units(self, installed_raw: bytes) -> set[str]:
+        """Decode the installed app-unit contract and reject malformed records."""
+        try:
+            manifest = cast(dict[str, object], json.loads(installed_raw))
+        except (json.JSONDecodeError, TypeError) as error:
+            raise MaintenanceError("installed node manifest is invalid") from error
+        applications = manifest.get("applications")
+        if not isinstance(applications, list):
+            raise MaintenanceError("installed node manifest lacks applications")
+        units: set[str] = set()
+        for application in applications:
+            if not isinstance(application, dict) or not isinstance(
+                application.get("units"), list
+            ):
+                raise MaintenanceError("installed application units are invalid")
+            for unit in application["units"]:
+                if not isinstance(unit, str) or not unit.endswith(".service"):
+                    raise MaintenanceError("installed unit identity is invalid")
+                units.add(unit)
+        return units
+
+    def _assignments(self, node_id: str) -> tuple[dict[str, object], ...]:
+        """Read old-schema owners that require an explicit remote fence."""
+        assignments: list[dict[str, object]] = []
+        for _, raw in self._client.get_prefix("/hanix/v1/assignments/"):
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError as error:
+                raise MaintenanceError("legacy assignment record is invalid") from error
+            if not isinstance(value, dict) or value.get("node_id") != node_id:
+                continue
+            if not all(
+                isinstance(value.get(field), expected)
+                for field, expected in (
+                    ("instance", str),
+                    ("unit", str),
+                    ("session_id", str),
+                    ("generation", int),
+                )
+            ):
+                raise MaintenanceError("legacy owner lacks generation-bound identity")
+            assignments.append(cast(dict[str, object], value))
+        return tuple(assignments)
+
+    def _fence_legacy(self, request: DrainRequest, deadline: float) -> None:
+        """Stop a legacy owner only after the new controller has revoked it."""
+        if self._fencer is None:
+            raise MaintenanceError("legacy node drain verifier is unavailable")
+        while time.monotonic() < deadline:
+            revoking = all(
+                self._assignment_revoking(cast(str, assignment["instance"]))
+                for assignment in request.legacy_assignments
+            )
+            if revoking:
+                break
+            time.sleep(self._poll_interval)
+        else:
+            raise MaintenanceError("controller did not begin legacy owner release")
+        units = tuple(
+            sorted(
+                {
+                    cast(str, assignment["unit"])
+                    for assignment in request.legacy_assignments
+                }
+            )
+        )
+        if not self._fencer.stop_legacy(request.target, request.user, units):
+            raise MaintenanceError("legacy owner fencing could not be verified")
+        observed_at = time.time()
+        for assignment in request.legacy_assignments:
+            instance = cast(str, assignment["instance"])
+            unit = cast(str, assignment["unit"])
+            session = cast(str, assignment["session_id"])
+            generation = cast(int, assignment["generation"])
+            self._client.put(
+                f"/hanix/v1/nodes/{request.node_id}/units/{unit}",
+                json.dumps(
+                    {
+                        "activeState": "inactive",
+                        "ready": False,
+                        "released": True,
+                        "sessionId": session,
+                        "generation": generation,
+                        "observedAt": observed_at,
+                    },
+                    sort_keys=True,
+                ),
+            )
+            self._client.put(
+                f"/hanix/v1/nodes/{request.node_id}/apps/{instance}",
+                json.dumps(
+                    {
+                        "status": "stopped",
+                        "released": True,
+                        "sessionId": session,
+                        "generation": generation,
+                        "observedAt": observed_at,
+                    },
+                    sort_keys=True,
+                ),
+            )
+
+    def _assignment_revoking(self, instance: str) -> bool:
+        """Confirm that the current leader has revoked one legacy assignment."""
+        raw = self._client.get(f"/hanix/v1/assignments/{instance}")
+        if raw is None:
+            return True
+        try:
+            assignment = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        return (
+            isinstance(assignment, dict)
+            and assignment.get("desiredState") == "revoking"
+        )
+
+    def _legacy_release_proven(self, request: DrainRequest) -> bool:
+        """Require each fenced proof to match its exact legacy session/generation."""
+        for assignment in request.legacy_assignments:
+            instance = cast(str, assignment["instance"])
+            session = cast(str, assignment["session_id"])
+            generation = cast(int, assignment["generation"])
+            raw = self._client.get(f"/hanix/v1/nodes/{request.node_id}/apps/{instance}")
+            if raw is None:
+                return False
+            try:
+                proof = json.loads(raw)
+            except json.JSONDecodeError:
+                return False
+            observed_at = proof.get("observedAt") if isinstance(proof, dict) else None
+            if not (
+                isinstance(proof, dict)
+                and proof.get("released") is True
+                and proof.get("sessionId") == session
+                and proof.get("generation") == generation
                 and isinstance(observed_at, (int, float))
                 and time.time() - observed_at <= self._observation_age
             ):

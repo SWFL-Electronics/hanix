@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
 
 from hanix.deployment import (
     BuildRunner,
@@ -13,6 +15,7 @@ from hanix.deployment import (
     StageRequest,
 )
 from hanix.maintenance import DrainRequest, NodeDrainCoordinator
+from hanix.manifest import InstalledManifestReader, ManifestError
 from hanix.operation import (
     DeploymentOperation,
     DeploymentStateMachine,
@@ -135,7 +138,10 @@ class DeploymentService:
             ):
                 raise OperationError("target system changed after the deployment plan")
             if self._maintenance is not None:
-                drain = self._maintenance.begin(inputs.node)
+                units = self._staged_units(staged.system_path, inputs.node)
+                drain = self._maintenance.begin(
+                    inputs.node, inputs.target, inputs.user, units
+                )
                 self._maintenance.wait(drain)
             self._operations.transition(inputs.operation_id, "activating", self._now())
             activation.activate(activation_request)
@@ -165,3 +171,22 @@ class DeploymentService:
     def _now(self) -> str:
         """Return a fresh UTC timestamp for a persisted state transition."""
         return datetime.now(UTC).isoformat()
+
+    def _staged_units(self, system_path: str, hostname: str) -> tuple[str, ...]:
+        """Read managed units directly from the immutable target generation."""
+        directory = Path(system_path) / "etc/hanix"
+        if not directory.exists():
+            return ()
+        try:
+            manifest = InstalledManifestReader().read(directory, hostname, system_path)
+        except ManifestError as error:
+            raise OperationError("staged node manifest is invalid") from error
+        units: set[str] = set()
+        for application in manifest.applications:
+            app_units = application.get("units")
+            if not isinstance(app_units, list) or any(
+                not isinstance(unit, str) for unit in app_units
+            ):
+                raise OperationError("staged app unit contract is invalid")
+            units.update(cast(str, unit) for unit in app_units)
+        return tuple(sorted(units))

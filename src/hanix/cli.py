@@ -17,7 +17,7 @@ from hanix.enrollment import EnrollmentError, EnrollmentPlanner, EnrollmentReque
 from hanix.etcd import EtcdClient, EtcdEndpoint
 from hanix.fleet import FleetDiscoveryError, FleetHydrator, TemplateInitializer
 from hanix.hardware import DiskFact
-from hanix.maintenance import NodeDrainCoordinator
+from hanix.maintenance import NodeDrainCoordinator, RemoteNodeFencer
 from hanix.operation import DeploymentStateMachine, SqliteOperationStore
 from hanix.planning import InstallationPlanner, InstallationRequest, PlanningError
 from hanix.service import DeploymentInputs, DeploymentService
@@ -159,7 +159,9 @@ class CommandLine:
             try:
                 etcd.connect()
                 service = DeploymentService(
-                    ProcessRunner(), store, NodeDrainCoordinator(etcd)
+                    ProcessRunner(),
+                    store,
+                    NodeDrainCoordinator(etcd, RemoteNodeFencer(ProcessRunner())),
                 )
                 operation = service.apply(
                     DeploymentInputs(
