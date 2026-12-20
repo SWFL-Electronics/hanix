@@ -9,10 +9,13 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-import psutil
+from pathlib import Path
+
+import psutil  # type: ignore[import-untyped]
 
 from hanix.agent import NodeHeartbeat, NodeRegistration
 from hanix.etcd import EtcdClient, EtcdEndpoint
+from hanix.manifest import InstalledManifestReader
 from hanix.resource import ResourceObserver
 
 
@@ -39,6 +42,7 @@ class AgentDaemon:
         self._role = arguments.role
         self._boot_time = psutil.boot_time()
         self._address = arguments.address
+        self._manifest_directory = Path("/etc/hanix")
         self._resources = ResourceObserver(lambda: shutil.disk_usage("/").free)
         self._session_id: str | None = None
 
@@ -46,11 +50,19 @@ class AgentDaemon:
         """Connect, register, and renew the lease in a bounded loop."""
         self._client.connect()
         self._session_id = self._heartbeat.register()
+        self._publish_installed_manifest()
         while True:
             self._publish_observations()
             self._apply_assignment()
             time.sleep(self._interval)
             self._heartbeat.heartbeat()
+
+    def _publish_installed_manifest(self) -> None:
+        """Publish this generation's installed specs separately from liveness."""
+        manifest = InstalledManifestReader().read(
+            self._manifest_directory, self._hostname, self._system_revision()
+        )
+        self._client.put(f"/hanix/v1/installed/{self._node_id}", manifest.serialize())
 
     def _apply_assignment(self) -> None:
         """Start the assigned local unit only when its node identity matches."""
@@ -157,7 +169,13 @@ class AgentDaemon:
         try:
             usage = shutil.disk_usage(path)
             mounted = os.path.ismount(path) or os.path.ismount("/srv/hanix")
-            return {"path": path, "mountPoint": "/srv/hanix", "mounted": mounted, "freeBytes": usage.free, "totalBytes": usage.total}
+            return {
+                "path": path,
+                "mountPoint": "/srv/hanix",
+                "mounted": mounted,
+                "freeBytes": usage.free,
+                "totalBytes": usage.total,
+            }
         except OSError:
             return {"path": path, "mounted": False}
 
@@ -182,7 +200,9 @@ class AgentDaemon:
         """Return interface addresses and monotonic byte counters."""
         interfaces = {}
         for name, addresses in psutil.net_if_addrs().items():
-            interfaces[name] = [address.address for address in addresses if address.address]
+            interfaces[name] = [
+                address.address for address in addresses if address.address
+            ]
         counters = psutil.net_io_counters(pernic=True)
         return {
             "interfaces": interfaces,
@@ -193,14 +213,34 @@ class AgentDaemon:
     def _pool_observation(self) -> list[dict[str, object]]:
         """Read bounded ZFS pool capacity and health without mutating storage."""
         try:
-            result = subprocess.run(["/run/wrappers/bin/sudo", "-n", "/run/current-system/sw/bin/zpool", "list", "-H", "-p"], check=False, capture_output=True, text=True, timeout=3)
+            result = subprocess.run(
+                [
+                    "/run/wrappers/bin/sudo",
+                    "-n",
+                    "/run/current-system/sw/bin/zpool",
+                    "list",
+                    "-H",
+                    "-p",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
         except (OSError, subprocess.SubprocessError):
             return []
         pools = []
         for line in result.stdout.splitlines():
             fields = line.split("\t")
             if len(fields) >= 11:
-                pools.append({"name": fields[0], "sizeBytes": int(fields[1]), "freeBytes": int(fields[2]), "health": fields[9]})
+                pools.append(
+                    {
+                        "name": fields[0],
+                        "sizeBytes": int(fields[1]),
+                        "freeBytes": int(fields[2]),
+                        "health": fields[9],
+                    }
+                )
         return pools
 
 

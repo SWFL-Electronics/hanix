@@ -201,7 +201,7 @@ class RevisionResolver:
         manifest_output = self._runner.run(
             ("nix", "eval", "--json", "--no-write-lock-file", reference)
         )
-        manifest = self._parse_manifest(manifest_output)
+        manifest = self._parse_manifest(manifest_output, revision)
         return RevisionResult(request.remote, request.ref, revision, manifest)
 
     def _validate(self, request: RevisionRequest) -> None:
@@ -218,7 +218,7 @@ class RevisionResolver:
             raise RevisionError("remote ref did not resolve to one full commit")
         return records[0]
 
-    def _parse_manifest(self, output: str) -> dict[str, object]:
+    def _parse_manifest(self, output: str, revision: str) -> dict[str, object]:
         """Validate the non-secret manifest JSON shape."""
         try:
             manifest = cast(dict[str, object], json.loads(output))
@@ -228,8 +228,25 @@ class RevisionResolver:
             ) from error
         if not isinstance(manifest, dict) or manifest.get("schemaVersion") != 1:
             raise RevisionError("pinned source returned an unsupported manifest")
-        if not isinstance(manifest.get("nodes"), list):
-            raise RevisionError("pinned source manifest lacks nodes")
+        if manifest.get("revision") != revision:
+            raise RevisionError(
+                "pinned source manifest revision does not match its commit"
+            )
+        applications = manifest.get("applications")
+        if not isinstance(manifest.get("nodes"), list) or not isinstance(
+            applications, list
+        ):
+            raise RevisionError("pinned source manifest lacks nodes or applications")
+        for application in applications:
+            if (
+                not isinstance(application, dict)
+                or not isinstance(application.get("instanceId"), str)
+                or not isinstance(application.get("specDigest"), str)
+                or not isinstance(application.get("eligibleNodes"), list)
+            ):
+                raise RevisionError(
+                    "pinned source manifest contains an invalid app spec"
+                )
         return manifest
 
 

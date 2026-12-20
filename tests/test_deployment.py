@@ -105,7 +105,9 @@ class TestRevisionResolver:
         runner.run = lambda arguments: (
             "b" * 40 + "\trefs/heads/main\n"
             if arguments[0] == "git"
-            else '{"schemaVersion":1,"nodes":[]}'
+            else '{"schemaVersion":1,"revision":"'
+            + "b" * 40
+            + '","nodes":[],"applications":[]}'
         )
         result = RevisionResolver(runner).resolve(
             RevisionRequest("https://github.example/fleet.git", "refs/heads/main")
@@ -119,6 +121,21 @@ class TestRevisionResolver:
         with pytest.raises(RevisionError):
             RevisionResolver(runner).resolve(
                 RevisionRequest("https://github.example/fleet.git", "main")
+            )
+
+    def test_rejects_manifest_from_another_revision(self) -> None:
+        """Never accept desired state that differs from the fetched commit."""
+        runner = FakeBuildRunner()
+        runner.run = lambda arguments: (
+            "b" * 40 + "\trefs/heads/main\n"
+            if arguments[0] == "git"
+            else '{"schemaVersion":1,"revision":"'
+            + "c" * 40
+            + '","nodes":[],"applications":[]}'
+        )
+        with pytest.raises(RevisionError, match="does not match"):
+            RevisionResolver(runner).resolve(
+                RevisionRequest("https://github.example/fleet.git", "refs/heads/main")
             )
 
 

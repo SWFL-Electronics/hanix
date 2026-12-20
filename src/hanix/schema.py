@@ -75,6 +75,7 @@ class SchemaCatalog:
         "session": ("agent",),
         "resources": ("agent",),
         "apps": ("agent",),
+        "installed": ("agent",),
         "leadership": ("controller",),
         "assignment": ("controller",),
         "owner": ("controller",),

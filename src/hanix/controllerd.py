@@ -3,10 +3,12 @@
 import argparse
 import json
 import signal
+from pathlib import Path
 from threading import Event
 
 from hanix.etcd import EtcdClient, EtcdEndpoint
 from hanix.leader import LeaderElector
+from hanix.manifest import DesiredManifestPublisher, ManifestError
 
 
 class ControllerDaemon:
@@ -21,6 +23,7 @@ class ControllerDaemon:
             self._client, arguments.controller_id, arguments.session_id
         )
         self._interval = arguments.interval
+        self._manifest_directory = Path("/etc/hanix")
         self._stop = Event()
 
     def run(self) -> None:
@@ -31,6 +34,7 @@ class ControllerDaemon:
         try:
             if not self._leader.acquire():
                 raise RuntimeError("controller leadership is already held")
+            self._publish_desired_manifest()
             while not self._stop.wait(self._interval):
                 self._publish_portal_assignment()
                 self._leader.renew()
@@ -42,6 +46,13 @@ class ControllerDaemon:
         """Request graceful lease release for a process termination signal."""
         del signum
         self._stop.set()
+
+    def _publish_desired_manifest(self) -> None:
+        """Publish the accepted immutable fleet contract before scheduling."""
+        try:
+            DesiredManifestPublisher(self._client).publish(self._manifest_directory)
+        except ManifestError as error:
+            raise RuntimeError(str(error)) from error
 
     def _publish_portal_assignment(self) -> None:
         """Assign the portal to the first live slave session."""
