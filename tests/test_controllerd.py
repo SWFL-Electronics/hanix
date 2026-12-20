@@ -343,6 +343,30 @@ class TestControllerReconciliation:
         moved = json.loads(daemon._client.values[key])
         assert moved["node_id"] == "slave-b"
 
+    def test_legacy_release_requires_matching_fenced_generation(self) -> None:
+        """Accept an SSH fence only for the exact old owner generation."""
+        daemon = self._daemon(())
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "old-boot",
+            "generation": 4,
+            "desiredState": "revoking",
+        }
+        proof = {
+            "released": True,
+            "sessionId": "old-boot",
+            "generation": 4,
+            "observedAt": 100,
+        }
+        records = (("/hanix/v1/nodes/slave-a/apps/web", json.dumps(proof).encode()),)
+        assert daemon._release_proven("web", assignment, records, 100)
+        stale = {**proof, "generation": 3}
+        stale_records = (
+            ("/hanix/v1/nodes/slave-a/apps/web", json.dumps(stale).encode()),
+        )
+        assert not daemon._release_proven("web", assignment, stale_records, 100)
+
     def test_dependencies_require_fresh_healthy_provider(self) -> None:
         """Reject missing and stale provider status before assigning a consumer."""
         daemon = self._daemon(())
