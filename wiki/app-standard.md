@@ -1,70 +1,51 @@
 # HaNix application standard
 
-An application is a versioned Nix flake plus a native NixOS module and
-registry metadata. The module declares installation and service lifecycle;
-HaNix owns placement, ownership, readiness observation and failover.
+An application is an independent versioned Nix flake with a package, a native
+NixOS module and a typed catalog record. The registry pins each app and
+aggregates the records and modules. The private fleet pins core and registry
+independently. Groups choose enabled applications; nodes choose their groups.
 
-## Contract checklist
+## Group declaration
 
-| Area | Required declaration | Rule |
-| --- | --- | --- |
-| Identity | `schemaVersion`, `appId`, `instanceId`, `contractVersion` | Stable and unique identifiers |
-| Version | `upstreamVersion`, immutable `flakeRevision` | Identify the exact source |
-| Lifecycle | `singleton`, `global`, or `native` | Singleton writers require a main unit |
-| Eligibility | groups or nodes | Do not mix group and node placement |
-| Units | `units`, `mainUnit` | Use systemd; no custom supervisor |
-| Readiness | `systemd`, `tcp`, or `http` plus timeout | Running is not automatically ready |
-| Network | port, private bind, optional domain/VIP | Ingress publishes verified endpoints |
-| SSO | capability plus `none`, `oidc`, `saml`, or `proxy` | Unsupported modes fail validation |
-| Resources | CPU shares and optional memory | Keep defaults modest |
-| Storage | provider/dataset requirements | Verify required mounts before startup |
-| Dependencies | provider/application identifiers | Failure blocks safely |
-
-## Core declaration
-
-The core application options are under `services.hanix.apps`:
+The public enable option is:
 
 ```nix
-{
-  services.hanix.apps.example = {
-    enable = true;
-    appType = "singleton";
-    placement.groups = [ "workload" ];
-    units = [ "example.service" ];
-    mainUnit = "example.service";
-    port = 8080;
-    web = { enable = true; domain = "example.example.org"; serveVip = true; };
-    capabilities = { sso = false; storage = false; };
-    readiness = "tcp";
-    startupTimeout = 30;
-    shutdownTimeout = 30;
-  };
-}
+services.hanix.hanixapp.example.enabled = true;
 ```
 
-The registry-owned module defines the package, systemd unit and service
-settings separately. A singleton must not independently start on boot unless
-it is explicitly declared as `native`.
+All registered applications use this option. Core declares typed common
+settings for instance lifecycle, eligibility, managed units, main unit, port,
+web and VIP behavior, SSO capabilities, resources, dependencies, storage,
+readiness and startup/shutdown timeouts. Each app module declares its own
+typed settings below the same `hanixapp.<name>` path and uses `mkIf enabled`
+to configure its package, user, service and required state.
 
-## Provider and secret rules
+The registry adds no application names, domains or credentials by hand. The
+app flake owns its defaults and exported contract; the registry lock file pins
+the app source. Unknown app names and invalid or unsupported contract values
+fail Nix evaluation.
 
-PostgreSQL, NFS, Caddy, Keepalived and Authentik are independently deployable
-provider applications, not mandatory core dependencies. Providers expose a
-readiness boundary and fail closed when unavailable. Credentials are runtime
-secret references, never metadata, fixtures, logs or generated manifests.
+## Runtime contract
 
-## Endpoint and readiness rules
+Nix installs application packages and allowlisted systemd units without
+starting managed workload units at boot. Core infrastructure retains ordinary
+boot activation. The agent reports installed unit state and the controller
+owns start/stop, assignment generations, readiness and failover. Caddy
+publishes only verified current endpoints. App modules must not implement a
+second scheduler or expose private services directly.
 
-Publish an endpoint only after assignment, unit readiness and valid liveness.
-Publications carry an instance and generation. Consumers ignore stale
-generations and withdraw a route when the current generation is revoked.
+## Application metadata
 
-## Required tests
+Every catalog entry supplies schema version, stable app and instance IDs,
+version, supported systems, module and package, unit allowlist and primary
+unit, readiness policy and timeouts, ports and web/SSO/VIP capabilities,
+dependencies, resource needs and storage requirements. IDs are unique and
+stable; secrets never appear in metadata or generated manifests.
 
-An app should provide a disposable NixOS test for module evaluation, startup,
-readiness, its private endpoint, unsupported configuration, provider failure,
-and persistent-data backup/restore where applicable:
+## Verification
 
-```sh
-nix flake check --accept-flake-config
-```
+App repositories run their package and NixOS module checks. The registry
+evaluates a registered app through the canonical option and rejects invalid
+catalog metadata. The consuming private fleet pins the registry lock revision
+and is rebuilt from an immutable remote Git revision before deployment is
+reported complete.

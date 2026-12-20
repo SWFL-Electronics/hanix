@@ -19,12 +19,12 @@
       nixosModules.default = {
         imports = [
           ./nix/modules/agent.nix
-          ./nix/modules/application.nix
           ./nix/modules/etcd.nix
           ./nix/modules/mount.nix
           ./nix/modules/nfs.nix
         ];
       };
+      applicationOptions = name: import ./nix/modules/application.nix { inherit name; };
       packages = eachSystem (pkgs: {
         default = packageFor pkgs;
       });
@@ -183,11 +183,11 @@
         appContract = pkgs.runCommand "hanix-app-contract" { } ''
           test -n "${toString ((nixpkgs.lib.nixosSystem {
             system = pkgs.system;
-            modules = [ ./nix/modules/application.nix { services.hanix.apps.example = {
-              enable = true; mainUnit = "example.service"; port = 8080;
+            modules = [ (import ./nix/modules/application.nix { name = "example"; }) { services.hanix.hanixapp.example = {
+              enabled = true; mainUnit = "example.service"; port = 8080;
               web.enable = true; web.domain = "example.test";
             }; } ];
-          }).config.services.hanix.apps.example.port)}"
+          }).config.services.hanix.hanixapp.example.port)}"
           touch $out
         '';
         nfsProvider = let
