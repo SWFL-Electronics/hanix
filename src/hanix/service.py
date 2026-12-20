@@ -1,6 +1,7 @@
 """Standalone deployment orchestration at the CLI boundary."""
 
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 
 from hanix.deployment import (
     BuildRunner,
@@ -89,11 +90,11 @@ class DeploymentService:
             )
         )
         try:
-            self._operations.transition(inputs.operation_id, "validating", timestamp)
+            self._operations.transition(inputs.operation_id, "validating", self._now())
             RemoteSourceResolver(self._runner).resolve(
                 RemoteSourceRequest(inputs.remote, inputs.revision, inputs.node)
             )
-            self._operations.transition(inputs.operation_id, "building", timestamp)
+            self._operations.transition(inputs.operation_id, "building", self._now())
             staged = StageBuilder(self._runner).stage(
                 StageRequest(
                     f"{inputs.remote}?rev={inputs.revision}#nixosConfigurations.{inputs.node}.config.system.build.toplevel",
@@ -102,17 +103,17 @@ class DeploymentService:
                 )
             )
             operation = self._operations.transition(
-                inputs.operation_id, "staged", timestamp
+                inputs.operation_id, "staged", self._now()
             )
             staged_operation = self._store.get(operation.operation_id)
             assert staged_operation is not None
             operation = replace(
                 staged_operation,
                 closure=staged.system_path,
-                updated_at=timestamp,
+                updated_at=self._now(),
             )
             self._store.save(operation)
-            self._operations.transition(inputs.operation_id, "activating", timestamp)
+            self._operations.transition(inputs.operation_id, "activating", self._now())
             RemoteActivationManager(self._runner).activate(
                 RemoteActivationRequest(
                     inputs.target,
@@ -122,15 +123,15 @@ class DeploymentService:
                     True,
                 )
             )
-            self._operations.transition(inputs.operation_id, "verifying", timestamp)
+            self._operations.transition(inputs.operation_id, "verifying", self._now())
             return self._operations.transition(
-                inputs.operation_id, "succeeded", timestamp
+                inputs.operation_id, "succeeded", self._now()
             )
         except Exception as error:
             failed = self._store.get(inputs.operation_id)
             if failed is not None and failed.state == "activating":
                 self._operations.transition(
-                    inputs.operation_id, "interrupted", timestamp, str(error)
+                    inputs.operation_id, "interrupted", self._now(), str(error)
                 )
             elif failed is not None and failed.state in {
                 "validating",
@@ -138,6 +139,10 @@ class DeploymentService:
                 "staged",
             }:
                 self._operations.transition(
-                    inputs.operation_id, "failed", timestamp, str(error)
+                    inputs.operation_id, "failed", self._now(), str(error)
                 )
             raise
+
+    def _now(self) -> str:
+        """Return a fresh UTC timestamp for a persisted state transition."""
+        return datetime.now(UTC).isoformat()
