@@ -60,7 +60,7 @@ class DeploymentStateMachine:
         "queued": frozenset({"validating", "cancelled", "interrupted"}),
         "validating": frozenset({"building", "failed", "cancelled", "interrupted"}),
         "building": frozenset({"staged", "failed", "cancelled", "interrupted"}),
-        "staged": frozenset({"activating", "cancelled", "interrupted"}),
+        "staged": frozenset({"activating", "failed", "cancelled", "interrupted"}),
         "activating": frozenset({"verifying", "failed", "interrupted"}),
         "verifying": frozenset({"succeeded", "failed", "interrupted"}),
         "succeeded": frozenset({"rolled_back", "interrupted"}),

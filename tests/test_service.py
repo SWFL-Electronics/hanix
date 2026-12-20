@@ -63,6 +63,7 @@ class RecordingMaintenance:
         """Store the command trace inspected when the drain begins."""
         self.runner = runner
         self.events: list[str] = []
+        self.fail_drain = False
 
     def begin(self, node_id: str):
         """Begin only after strict SSH has read the current generation."""
@@ -78,6 +79,8 @@ class RecordingMaintenance:
     def wait(self, request) -> None:
         """Record that release proof completed before activation."""
         self.events.append("wait")
+        if self.fail_drain:
+            raise RuntimeError("installed node manifest is unavailable")
 
     def finish(self, request) -> None:
         """Record the completed maintenance lifecycle."""
@@ -171,4 +174,36 @@ class TestDeploymentService:
             "t1",
         )
         assert result.state == "succeeded"
+        assert maintenance.events == ["begin:node-a", "wait", "finish"]
+
+    def test_failed_drain_records_failure_without_activation(self) -> None:
+        """Persist a release-proof failure and keep the prior generation."""
+        runner = FakeDeploymentRunner()
+        maintenance = RecordingMaintenance(runner)
+        maintenance.fail_drain = True
+        store = MemoryStore()
+        service = DeploymentService(runner, store, maintenance)  # type: ignore[arg-type]
+        try:
+            service.apply(
+                DeploymentInputs(
+                    "op-drain-fail",
+                    "https://example/fleet.git",
+                    "a" * 40,
+                    "node-a",
+                    "/nix/store/" + "b" * 32 + "-old-system",
+                    "node-a",
+                    "/run/hanix/op-drain-fail",
+                ),
+                True,
+                "t1",
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the missing release proof must block activation")
+        operation = store.get("op-drain-fail")
+        assert operation is not None
+        assert operation.state == "failed"
+        assert operation.error == "installed node manifest is unavailable"
+        assert not any("switch-to-configuration" in call[-1] for call in runner.calls)
         assert maintenance.events == ["begin:node-a", "wait", "finish"]
