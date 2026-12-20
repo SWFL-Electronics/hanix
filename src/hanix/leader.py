@@ -45,6 +45,18 @@ class LeaderElector:
         self._lease: Any | None = None
         self._key = "/hanix/v1/leadership/controller"
 
+    @property
+    def session_id(self) -> str:
+        """Return the immutable session value used in leadership comparisons."""
+        return self._leadership.session_id
+
+    @property
+    def lease(self) -> Any:
+        """Return the active leadership lease for fenced assignments."""
+        if self._lease is None:
+            raise RuntimeError("controller does not hold leadership")
+        return self._lease
+
     def acquire(self, ttl: int = 15) -> bool:
         """Atomically claim the controller key under a fresh lease."""
         self._lease = self._client.grant_lease(ttl)

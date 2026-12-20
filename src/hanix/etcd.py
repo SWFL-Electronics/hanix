@@ -153,6 +153,36 @@ class EtcdClient:
         )
         return bool(success)
 
+    def replace_assignment_if_leader(
+        self,
+        key: str,
+        expected: bytes | None,
+        value: str,
+        owner_key: str,
+        leadership_session: str,
+        lease: Any,
+    ) -> bool:
+        """Replace one assignment only while the expected leader and value hold."""
+        client = self._require_client()
+        previous = (
+            client.transactions.version(key) == 0
+            if expected is None
+            else client.transactions.value(key) == expected
+        )
+        success, _ = client.transaction(
+            compare=[
+                previous,
+                client.transactions.value("/hanix/v1/leadership/controller")
+                == leadership_session,
+            ],
+            success=[
+                client.transactions.put(key, value, lease=lease),
+                client.transactions.put(owner_key, value),
+            ],
+            failure=[],
+        )
+        return bool(success)
+
     def watch(self, prefix: str, revision: int = 0) -> Iterator[EtcdEvent]:
         """Yield prefix events from a requested revision for reconnect callers."""
         client = self._require_client()

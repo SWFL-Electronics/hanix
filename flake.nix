@@ -83,6 +83,25 @@
           assert client.get("/hanix/v1/nodes/node-a/session/old") == b"old"
           assert client.compare_and_swap("/hanix/v1/integration", 0, "one")
           assert not client.compare_and_swap("/hanix/v1/integration", 0, "two")
+          assignment_lease = client.grant_lease(30)
+          client.put("/hanix/v1/leadership/controller", "assignment-leader", lease=assignment_lease)
+          assignment_value = '{"instance":"web","generation":1}'
+          assert client.replace_assignment_if_leader(
+              "/hanix/v1/assignments/web", None, assignment_value,
+              "/hanix/v1/owners/web", "assignment-leader", assignment_lease,
+          )
+          assert client.get("/hanix/v1/owners/web") == assignment_value.encode()
+          assert not client.replace_assignment_if_leader(
+              "/hanix/v1/assignments/web", b"stale", "{}",
+              "/hanix/v1/owners/web", "assignment-leader", assignment_lease,
+          )
+          assert not client.replace_assignment_if_leader(
+              "/hanix/v1/assignments/web", assignment_value.encode(), "{}",
+              "/hanix/v1/owners/web", "former-leader", assignment_lease,
+          )
+          client.revoke_lease(assignment_lease)
+          assert client.get("/hanix/v1/assignments/web") is None
+          assert client.get("/hanix/v1/owners/web") == assignment_value.encode()
           received = []
           def consume():
               received.append(next(client.watch("/hanix/v1/watch/")))

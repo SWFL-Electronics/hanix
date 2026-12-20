@@ -50,6 +50,8 @@ class AgentDaemon:
         self._resources = ResourceObserver(lambda: shutil.disk_usage("/").free)
         self._session_id: str | None = None
         self._generations: dict[str, int] = {}
+        self._started_at: dict[str, float] = {}
+        self._requested: set[tuple[str, int, str]] = set()
 
     def run(self) -> None:
         """Connect, register, and renew the lease in a bounded loop."""
@@ -107,28 +109,29 @@ class AgentDaemon:
                 )
                 if owns:
                     self._generations[instance] = assignment["generation"]
+                    started_at = self._started_at.setdefault(instance, time.monotonic())
+                else:
+                    self._started_at.pop(instance, None)
+                    self._requested = {
+                        request for request in self._requested if request[0] != instance
+                    }
+                    started_at = time.monotonic()
                 unit_ready: list[bool] = []
+                unit_released: list[bool] = []
+                unit_failed: list[bool] = []
                 for unit in cast(list[str], app["units"]):
                     try:
                         state = await adapter.state(unit)
-                        if owns and state.active != "active":
-                            await adapter.start(unit)
-                        elif not owns and state.active == "active":
+                        generation = assignment.get("generation", 0)
+                        request = (instance, generation, unit)
+                        if owns and state.active not in ("active", "failed"):
+                            if request not in self._requested:
+                                await adapter.start(unit)
+                                self._requested.add(request)
+                                state = await adapter.state(unit)
+                        elif not owns and state.active not in ("inactive", "dead"):
                             await adapter.stop(unit)
-                        deadline = time.monotonic() + cast(
-                            int, app.get("startupTimeout", 30)
-                        )
-                        while owns and time.monotonic() < deadline:
                             state = await adapter.state(unit)
-                            if state.active == "failed" or state.result not in (
-                                "success",
-                                "unknown",
-                                "",
-                            ):
-                                break
-                            if state.active == "active":
-                                break
-                            await asyncio.sleep(0.25)
                         policy = HealthPolicy(
                             cast(
                                 Literal["systemd", "tcp", "http"],
@@ -143,22 +146,39 @@ class AgentDaemon:
                                 port=cast(int | None, port), path="/health"
                             )
                         )
+                        timed_out = (
+                            owns
+                            and time.monotonic() - started_at
+                            >= cast(int, app.get("startupTimeout", 30))
+                            and not ready
+                        )
                         unit_ready.append(ready)
+                        unit_released.append(not owns and state.active == "inactive")
+                        unit_failed.append(
+                            state.active == "failed"
+                            or state.result not in ("success", "unknown", "")
+                            or timed_out
+                        )
                         observation = {
                             "activeState": state.active,
                             "subState": state.substate,
                             "result": state.result,
                             "ready": ready,
-                            "status": self._unit_status(owns, state.active, ready),
+                            "status": self._unit_status(
+                                owns, state.active, ready, timed_out
+                            ),
                             "observedAt": time.time(),
                             "sessionId": self._session_id,
-                            "generation": assignment.get("generation")
-                            if owns
-                            else None,
+                            "generation": assignment.get(
+                                "generation", self._generations.get(instance)
+                            ),
+                            "released": not owns and state.active == "inactive",
                             "specDigest": app["specDigest"],
                         }
                     except Exception as error:
                         unit_ready.append(False)
+                        unit_released.append(False)
+                        unit_failed.append(True)
                         observation = {
                             "activeState": "unknown",
                             "subState": "unknown",
@@ -167,9 +187,10 @@ class AgentDaemon:
                             "status": "failed" if owns else "stopped",
                             "observedAt": time.time(),
                             "sessionId": self._session_id,
-                            "generation": assignment.get("generation")
-                            if owns
-                            else None,
+                            "generation": assignment.get(
+                                "generation", self._generations.get(instance)
+                            ),
+                            "released": not owns,
                             "specDigest": app["specDigest"],
                         }
                     self._client.put(
@@ -177,6 +198,9 @@ class AgentDaemon:
                         json.dumps(observation, sort_keys=True),
                     )
                 ready = bool(unit_ready) and all(unit_ready)
+                failed = any(unit_failed)
+                if ready or failed or not owns:
+                    self._started_at.pop(instance, None)
                 self._client.put(
                     f"/hanix/v1/nodes/{self._node_id}/apps/{instance}",
                     json.dumps(
@@ -184,14 +208,19 @@ class AgentDaemon:
                             "status": "healthy"
                             if ready
                             else "failed"
+                            if owns and failed
+                            else "starting"
                             if owns
                             else "stopped",
                             "ready": ready,
                             "observedAt": time.time(),
                             "sessionId": self._session_id,
-                            "generation": assignment.get("generation")
-                            if owns
-                            else None,
+                            "generation": assignment.get(
+                                "generation", self._generations.get(instance)
+                            ),
+                            "released": not owns
+                            and bool(unit_released)
+                            and all(unit_released),
                             "specDigest": app["specDigest"],
                         },
                         sort_keys=True,
@@ -232,13 +261,13 @@ class AgentDaemon:
             for path in cast(list[object], application.get("storage", []))
         )
 
-    def _unit_status(self, owns: bool, state: str, ready: bool) -> str:
+    def _unit_status(self, owns: bool, state: str, ready: bool, timed_out: bool) -> str:
         """Classify an observed unit without treating missing state as healthy."""
         if ready:
             return "healthy"
         if not owns:
             return "stopped"
-        return "failed" if state == "failed" else "starting"
+        return "failed" if state == "failed" or timed_out else "starting"
 
     def _publish_observations(self) -> None:
         """Publish current resources and managed-unit state for scheduling."""

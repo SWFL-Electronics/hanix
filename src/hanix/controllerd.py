@@ -3,8 +3,10 @@
 import argparse
 import json
 import signal
+import time
 from pathlib import Path
 from threading import Event
+from typing import cast
 
 from hanix.etcd import EtcdClient, EtcdEndpoint
 from hanix.leader import LeaderElector
@@ -36,7 +38,7 @@ class ControllerDaemon:
                 raise RuntimeError("controller leadership is already held")
             self._publish_desired_manifest()
             while not self._stop.wait(self._interval):
-                self._publish_portal_assignment()
+                self._reconcile_applications()
                 self._leader.renew()
         finally:
             self._leader.release()
@@ -54,70 +56,419 @@ class ControllerDaemon:
         except ManifestError as error:
             raise RuntimeError(str(error)) from error
 
-    def _publish_portal_assignment(self) -> None:
-        """Assign the portal to the first live slave session."""
-        nodes = self._client.get_prefix("/hanix/v1/nodes/")
+    def _reconcile_applications(self) -> None:
+        """Reconcile every desired app using installed contracts and observations."""
+        raw = self._client.get("/hanix/v1/manifest/current")
+        if raw is None:
+            raise RuntimeError("accepted desired manifest is unavailable")
+        desired = json.loads(raw)
+        if not isinstance(desired, dict) or not isinstance(
+            desired.get("applications"), list
+        ):
+            raise RuntimeError("accepted desired manifest is invalid")
+        applications = {
+            app["instanceId"]: app
+            for app in desired["applications"]
+            if isinstance(app, dict) and isinstance(app.get("instanceId"), str)
+        }
+        nodes = self._client.get_prefix("/hanix/v1/nodes/") + self._client.get_prefix(
+            "/hanix/v1/installed/"
+        )
         identities: dict[str, dict[str, object]] = {}
         sessions: dict[str, str] = {}
+        installed: dict[str, dict[str, dict[str, object]]] = {}
         for key, raw in nodes:
-            if key.endswith("/identity"):
-                identities[key.split("/")[4]] = json.loads(raw)
+            parts = key.split("/")
+            if key.startswith("/hanix/v1/installed/") and len(parts) == 5:
+                try:
+                    record = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict):
+                    node_id = parts[4]
+                    installed[node_id] = {
+                        cast(str, item["instanceId"]): item
+                        for item in cast(
+                            list[dict[str, object]], record.get("applications", [])
+                        )
+                        if isinstance(item.get("instanceId"), str)
+                    }
+                continue
+            if len(parts) < 6:
+                continue
+            node_id = parts[4]
+            try:
+                record = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if key.endswith("/identity") and isinstance(record, dict):
+                identities[node_id] = record
             elif "/session/" in key:
-                node_id = key.split("/")[4]
                 sessions[node_id] = key.rsplit("/", 1)[1]
-        eligible = self._rank_eligible_nodes(identities, sessions, nodes)
-        if not eligible:
-            return
-        current_raw = self._client.get("/hanix/v1/assignments/hanix-portal")
-        generation = 1
-        if current_raw is not None:
-            current = json.loads(current_raw)
-            generation = int(current.get("generation", 0))
-            previous_node = current.get("node_id")
-            previous_unit = current.get("unit")
-            next_node = eligible[0]
-            if previous_node in eligible and current.get("session_id") == sessions.get(
-                previous_node
-            ):
-                if isinstance(previous_unit, str) and self._unit_is_healthy(
-                    previous_node, previous_unit
+            elif key.endswith("/resources") and isinstance(record, dict):
+                identities.setdefault(node_id, {})["resources"] = record
+        now = time.time()
+        for instance, application in applications.items():
+            self._reconcile_application(
+                instance,
+                application,
+                cast(str, desired["revision"]),
+                identities,
+                sessions,
+                installed,
+                nodes,
+                now,
+            )
+        for key, value in self._client.get_prefix("/hanix/v1/assignments/"):
+            instance = key.rsplit("/", 1)[1]
+            if instance not in applications:
+                try:
+                    assignment = json.loads(value)
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    isinstance(assignment, dict)
+                    and assignment.get("desiredState") != "revoking"
                 ):
+                    self._revoke(instance, value, assignment, "disabled", now)
+
+    def _reconcile_application(
+        self,
+        instance: str,
+        app: dict[str, object],
+        revision: str,
+        identities: dict[str, dict[str, object]],
+        sessions: dict[str, str],
+        installed: dict[str, dict[str, dict[str, object]]],
+        records: tuple[tuple[str, bytes], ...],
+        now: float,
+    ) -> None:
+        """Retain healthy ownership or safely revoke and replace one instance."""
+        key = f"/hanix/v1/assignments/{instance}"
+        current_raw = self._client.get(key)
+        owner_raw = self._client.get(f"/hanix/v1/owners/{instance}")
+        current = (
+            json.loads(current_raw)
+            if current_raw
+            else json.loads(owner_raw)
+            if owner_raw
+            else None
+        )
+        dependencies = cast(list[str], app.get("dependencies", []))
+        missing = [
+            dependency
+            for dependency in dependencies
+            if not self._dependency_ready(dependency, now)
+        ]
+        if missing:
+            if isinstance(current, dict) and current.get("desiredState") != "revoking":
+                self._revoke(
+                    instance, current_raw, current, "dependency unavailable", now
+                )
+            self._client.put(
+                f"/hanix/v1/apps/{instance}/status",
+                json.dumps(
+                    {
+                        "state": "blocked",
+                        "reason": "dependencies unavailable",
+                        "dependencies": missing,
+                        "observedAt": now,
+                    },
+                    sort_keys=True,
+                ),
+            )
+            return
+        if isinstance(current, dict):
+            if current.get("desiredState") == "revoking":
+                if not self._release_proven(instance, current, records, now):
                     return
-                # Keep the lease owner's assignment while its agent starts the
-                # unit; readiness is reported on the next heartbeat. Evicting
-                # immediately creates a start/stop oscillation every interval.
+            elif self._assignment_healthy(instance, current, records, now):
+                refreshed = {**current, "expiresAt": now + self._interval * 3}
+                self._replace_assignment(key, current_raw, refreshed)
                 return
-                next_node = eligible[0]
-            if (
-                isinstance(previous_node, str)
-                and isinstance(previous_unit, str)
-                and previous_node != next_node
-            ):
-                if not self._takeover_is_safe(previous_node, previous_unit):
-                    return
-            generation += 1
+            else:
+                self._record_failure(instance, current, records, now)
+                self._revoke(instance, current_raw, current, "unhealthy", now)
+                return
+        generation = (
+            int(current.get("generation", 0)) + 1 if isinstance(current, dict) else 1
+        )
+        eligible = cast(list[str], app.get("eligibleNodes", []))
+        candidates = self._rank_eligible_nodes(identities, sessions, records)
+        digest = app.get("specDigest")
+        next_node = next(
+            (
+                node
+                for node in candidates
+                if node in eligible
+                and isinstance(digest, str)
+                and installed.get(node, {}).get(instance, {}).get("specDigest")
+                == digest
+                and not self._failed_for_spec(instance, node, digest, now)
+            ),
+            None,
+        )
+        if next_node is None:
+            self._client.put(
+                f"/hanix/v1/apps/{instance}/status",
+                json.dumps(
+                    {
+                        "state": "blocked",
+                        "reason": "no eligible installed node",
+                        "specDigest": digest,
+                        "observedAt": now,
+                    },
+                    sort_keys=True,
+                ),
+            )
+            return
         assignment = {
-            "instance": "hanix-portal",
+            "instance": instance,
             "node_id": next_node,
             "session_id": sessions[next_node],
             "generation": generation,
-            "unit": "hanix-portal.service",
+            "specDigest": digest,
+            "desiredRevision": revision,
+            "desiredState": "running",
+            "issuedAt": now,
+            "expiresAt": now + self._interval * 3,
+            "startupTimeout": app.get("startupTimeout", 30),
+            "unit": app.get("mainUnit"),
         }
+        if not self._replace_assignment(key, current_raw, assignment):
+            return
         self._client.put(
-            "/hanix/v1/assignments/hanix-portal", json.dumps(assignment, sort_keys=True)
+            f"/hanix/v1/apps/{instance}/status",
+            json.dumps(
+                {
+                    "state": "starting",
+                    "nodeId": next_node,
+                    "generation": generation,
+                    "specDigest": digest,
+                    "observedAt": now,
+                },
+                sort_keys=True,
+            ),
         )
 
-    def _unit_is_healthy(self, node_id: str, unit: str) -> bool:
-        """Return whether the assigned unit is actively ready on its owner."""
-        raw = self._client.get(f"/hanix/v1/nodes/{node_id}/units/{unit}")
+    def _replace_assignment(
+        self, key: str, expected: bytes | None, value: dict[str, object]
+    ) -> bool:
+        """CAS an assignment under the currently held controller lease."""
+        return self._client.replace_assignment_if_leader(
+            key,
+            expected,
+            json.dumps(value, sort_keys=True),
+            f"/hanix/v1/owners/{value['instance']}",
+            self._leader.session_id,
+            self._leader.lease,
+        )
+
+    def _assignment_healthy(
+        self,
+        instance: str,
+        assignment: dict[str, object],
+        records: tuple[tuple[str, bytes], ...],
+        now: float,
+    ) -> bool:
+        """Require fresh matching per-app ownership and readiness observations."""
+        node = assignment.get("node_id")
+        generation = assignment.get("generation")
+        for key, raw in records:
+            if key == f"/hanix/v1/nodes/{node}/apps/{instance}":
+                try:
+                    observation = json.loads(raw)
+                except json.JSONDecodeError:
+                    return False
+                if not isinstance(observation, dict):
+                    return False
+                observed_at = observation.get("observedAt")
+                if observed_at is None:
+                    issued_at = assignment.get("issuedAt")
+                    timeout = assignment.get("startupTimeout", 30)
+                    expires = assignment.get("expiresAt")
+                    return (
+                        isinstance(expires, (int, float))
+                        and expires > now
+                        and isinstance(issued_at, (int, float))
+                        and isinstance(timeout, (int, float))
+                        and now - issued_at <= timeout + self._interval * 2
+                    )
+                expires = assignment.get("expiresAt")
+                return (
+                    observation.get("status") in ("healthy", "starting")
+                    and observation.get("sessionId") == assignment.get("session_id")
+                    and observation.get("generation") == generation
+                    and observation.get("specDigest") == assignment.get("specDigest")
+                    and isinstance(expires, (int, float))
+                    and expires > now
+                    and isinstance(observed_at, (int, float))
+                    and now - observed_at <= self._interval * 3
+                )
+        issued_at = assignment.get("issuedAt")
+        timeout = assignment.get("startupTimeout", 30)
+        expires = assignment.get("expiresAt")
+        return (
+            isinstance(expires, (int, float))
+            and expires > now
+            and isinstance(issued_at, (int, float))
+            and isinstance(timeout, (int, float))
+            and now - issued_at <= timeout + self._interval * 2
+        )
+
+    def _record_failure(
+        self,
+        instance: str,
+        assignment: dict[str, object],
+        records: tuple[tuple[str, bytes], ...],
+        now: float,
+    ) -> None:
+        """Persist an observed failed owner so controller restarts retain retries."""
+        node = assignment.get("node_id")
+        if not isinstance(node, str):
+            return
+        previous = self._client.get(f"/hanix/v1/apps/{instance}/failures/{node}")
+        attempts = 1
+        if previous is not None:
+            try:
+                old_failure = json.loads(previous)
+            except json.JSONDecodeError:
+                old_failure = {}
+            if isinstance(old_failure, dict) and old_failure.get(
+                "specDigest"
+            ) == assignment.get("specDigest"):
+                attempts = int(old_failure.get("attempts", 0)) + 1
+        for key, raw in records:
+            if key == f"/hanix/v1/nodes/{node}/apps/{instance}":
+                try:
+                    observation = json.loads(raw)
+                except json.JSONDecodeError:
+                    return
+                if (
+                    isinstance(observation, dict)
+                    and observation.get("status") == "failed"
+                ):
+                    self._client.put(
+                        f"/hanix/v1/apps/{instance}/failures/{node}",
+                        json.dumps(
+                            {
+                                "specDigest": assignment.get("specDigest"),
+                                "generation": assignment.get("generation"),
+                                "reason": observation.get(
+                                    "result", "startup or health failed"
+                                ),
+                                "attempts": attempts,
+                                "observedAt": now,
+                                "retryAfter": now
+                                + min(300, 30 * (2 ** (attempts - 1))),
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+                return
+
+    def _release_proven(
+        self,
+        instance: str,
+        assignment: dict[str, object],
+        records: tuple[tuple[str, bytes], ...],
+        now: float,
+    ) -> bool:
+        """Require fresh generation-bound stopped proof before failover."""
+        node = assignment.get("node_id")
+        if not isinstance(node, str):
+            return False
+        node_session = next(
+            (session for key, session in self._session_records(records) if key == node),
+            None,
+        )
+        if node_session is not None and node_session != assignment.get("session_id"):
+            return True
+        proof = None
+        for key, raw in records:
+            if key == f"/hanix/v1/nodes/{node}/apps/{instance}":
+                try:
+                    proof = json.loads(raw)
+                except json.JSONDecodeError:
+                    return False
+                break
+        observed_at = proof.get("observedAt") if isinstance(proof, dict) else None
+        return (
+            isinstance(proof, dict)
+            and proof.get("released") is True
+            and proof.get("sessionId") == assignment.get("session_id")
+            and proof.get("generation") == assignment.get("generation")
+            and isinstance(observed_at, (int, float))
+            and now - observed_at <= self._interval * 3
+        )
+
+    def _session_records(
+        self, records: tuple[tuple[str, bytes], ...]
+    ) -> list[tuple[str, str]]:
+        """Decode live node session keys for reboot fencing decisions."""
+        return [
+            (key.split("/")[4], key.rsplit("/", 1)[1])
+            for key, _ in records
+            if "/session/" in key
+        ]
+
+    def _revoke(
+        self,
+        instance: str,
+        raw: bytes | None,
+        assignment: dict[str, object],
+        reason: str,
+        now: float,
+    ) -> None:
+        """Expire an unhealthy owner and request its local agent to stop units."""
+        revoked = {**assignment, "desiredState": "revoking", "expiresAt": now - 1}
+        if self._replace_assignment(f"/hanix/v1/assignments/{instance}", raw, revoked):
+            self._client.put(
+                f"/hanix/v1/apps/{instance}/status",
+                json.dumps(
+                    {
+                        "state": "failing_over",
+                        "reason": reason,
+                        "generation": assignment.get("generation"),
+                        "observedAt": now,
+                    },
+                    sort_keys=True,
+                ),
+            )
+
+    def _failed_for_spec(
+        self, instance: str, node: str, digest: str, now: float
+    ) -> bool:
+        """Exclude a failed node until its bounded retry cooldown expires."""
+        raw = self._client.get(f"/hanix/v1/apps/{instance}/failures/{node}")
         if raw is None:
             return False
         try:
-            observation = json.loads(raw)
+            failure = json.loads(raw)
+        except json.JSONDecodeError:
+            return True
+        return (
+            isinstance(failure, dict)
+            and failure.get("specDigest") == digest
+            and isinstance(failure.get("retryAfter"), (int, float))
+            and failure["retryAfter"] > now
+        )
+
+    def _dependency_ready(self, instance: str, now: float) -> bool:
+        """Require fresh healthy state from every declared provider app."""
+        raw = self._client.get(f"/hanix/v1/apps/{instance}/status")
+        if raw is None:
+            return False
+        try:
+            status = json.loads(raw)
         except json.JSONDecodeError:
             return False
-        return observation.get("activeState") == "active" and bool(
-            observation.get("ready")
+        observed_at = status.get("observedAt") if isinstance(status, dict) else None
+        return (
+            isinstance(status, dict)
+            and status.get("state") == "healthy"
+            and isinstance(observed_at, (int, float))
+            and now - observed_at <= self._interval * 3
         )
 
     def _rank_eligible_nodes(

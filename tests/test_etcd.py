@@ -26,13 +26,30 @@ class FakeLease:
 class FakeTransactions:
     """Provide the transaction expressions used by the adapter."""
 
-    def version(self, key: str) -> tuple[str, str]:
+    def version(self, key: str) -> "FakeComparison":
         """Return a comparable version expression."""
-        return ("version", key)
+        return FakeComparison("version", key)
 
-    def put(self, key: str, value: str) -> tuple[str, str, str]:
+    def value(self, key: str) -> "FakeComparison":
+        """Return a value comparison expression."""
+        return FakeComparison("value", key)
+
+    def put(self, key: str, value: str, lease: object = None) -> tuple[object, ...]:
         """Return a put operation."""
-        return ("put", key, value)
+        return ("put", key, value, lease) if lease is not None else ("put", key, value)
+
+
+class FakeComparison:
+    """Represent an etcd comparison until its expected value is supplied."""
+
+    def __init__(self, operation: str, key: str) -> None:
+        """Store comparison kind and key."""
+        self.operation = operation
+        self.key = key
+
+    def __eq__(self, expected: object) -> tuple[str, str, str, object]:
+        """Build a stable inspectable comparison expression."""
+        return ("compare", self.operation, self.key, expected)
 
 
 class FakeClient:
@@ -91,3 +108,46 @@ class TestEtcdClient:
         client = EtcdClient((EtcdEndpoint("node"),))
         with pytest.raises(EtcdError, match="not connected"):
             client.compare_and_swap("/hanix/v1/key", 0, "value")
+
+    def test_assignment_update_is_leader_fenced_and_persists_owner(self) -> None:
+        """Keep owner history durable while leasing assignment state."""
+
+        class TransactionClient(FakeClient):
+            """Capture transaction arguments for the assignment CAS."""
+
+            def transaction(self, **kwargs: object) -> tuple[bool, object]:
+                """Return the compare result and retain the exact operations."""
+                self.transaction_arguments = kwargs
+                return True, None
+
+        client = EtcdClient((EtcdEndpoint("node"),))
+        raw = TransactionClient()
+        client._client = raw
+        lease = object()
+        assert client.replace_assignment_if_leader(
+            "/hanix/v1/assignments/web",
+            None,
+            '{"instance":"web"}',
+            "/hanix/v1/owners/web",
+            "leader-session",
+            lease,
+        )
+        transaction = raw.transaction_arguments
+        assert transaction["compare"] == [
+            ("compare", "version", "/hanix/v1/assignments/web", 0),
+            (
+                "compare",
+                "value",
+                "/hanix/v1/leadership/controller",
+                "leader-session",
+            ),
+        ]
+        assert transaction["success"] == [
+            (
+                "put",
+                "/hanix/v1/assignments/web",
+                '{"instance":"web"}',
+                lease,
+            ),
+            ("put", "/hanix/v1/owners/web", '{"instance":"web"}'),
+        ]
