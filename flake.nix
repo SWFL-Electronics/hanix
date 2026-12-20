@@ -48,11 +48,6 @@
         existing = pkgs.nixosTest (import ./tests/existing.nix { inherit pkgs nixpkgs; });
         installerDirect = pkgs.nixosTest (import ./tests/install-direct.nix { inherit pkgs nixpkgs; });
         installerZfs = pkgs.nixosTest (import ./tests/install-zfs.nix { inherit pkgs nixpkgs; });
-        enrollmentGate = pkgs.runCommand "hanix-enrollment-gate" { } ''
-          test "${(import ./template/nodes/sample-master.nix).role}" = master
-          test "${(import ./template/nodes/sample-slave.nix).role}" = slave
-          touch $out
-        '';
         deploy = pkgs.nixosTest (import ./tests/deploy.nix { inherit pkgs; });
         etcdIntegration = pkgs.runCommand "hanix-etcd-integration" {
           nativeBuildInputs = [ pkgs.etcd pkgs.openssl ];
@@ -206,14 +201,10 @@
         nfsVm = pkgs.nixosTest (import ./tests/nfs.nix { inherit pkgs; });
         storageVm = pkgs.nixosTest (import ./tests/storage.nix { inherit pkgs; });
         recoveryAudit = pkgs.runCommand "hanix-recovery-audit" { } ''
-          ! ${pkgs.ripgrep}/bin/rg -n '(file:|path:|/home/|/mnt/|forgejo)' ${./flake.nix} ${./template/flake.nix}
+          ! ${pkgs.ripgrep}/bin/rg -n '(file:|path:|/home/|/mnt/|forgejo)' ${./flake.nix}
           test -s ${./RECOVERY.md}
           touch $out
         '';
       });
-      templates.default = {
-        path = ./template;
-        description = "Private HaNix fleet template";
-      };
     };
 }

@@ -17,7 +17,7 @@ in
   name = "hanix-existing-host-preservation";
   nodes.machine = { ... }: {
     virtualisation.emptyDiskImages = [ 2048 ];
-    imports = [ ../template/profiles/uefi-zfs.nix ];
+    imports = [ ../nix/profiles/uefi-zfs.nix ];
     environment.systemPackages = with pkgs; [ gptfdisk zfs ];
     system.extraDependencies = [ alternateSystem.config.system.build.toplevel ];
     networking.hostId = "deadbeef";

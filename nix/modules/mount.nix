@@ -34,5 +34,12 @@ in
     default = { };
   };
 
-  config = lib.mkMerge (lib.mapAttrsToList mountConfig mounts);
+  config.fileSystems = lib.mapAttrs'
+    (name: settings: lib.nameValuePair settings.mountPath
+      (mountConfig name settings).fileSystems.${settings.mountPath})
+    mounts;
+  config.systemd.services = lib.mapAttrs'
+    (name: settings: lib.nameValuePair "hanix-mount-${name}"
+      (mountConfig name settings).systemd.services."hanix-mount-${name}")
+    mounts;
 }

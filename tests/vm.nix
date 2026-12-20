@@ -5,8 +5,8 @@
   nodes.machine = { ... }: {
     virtualisation.emptyDiskImages = [ 2048 ];
     imports = [
-      ../template/profiles/uefi-zfs.nix
-      ../template/policies/admin.nix
+      ../nix/profiles/uefi-zfs.nix
+      ../nix/profiles/admin.nix
     ];
     hanix.hardwareProfile = "uefi-zfs";
     networking.hostId = "deadbeef";

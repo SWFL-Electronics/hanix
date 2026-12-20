@@ -26,12 +26,13 @@ nix flake check --accept-flake-config
 ## Create the private fleet
 
 ```sh
-hanix fleet init /srv/authoring/private-hanix-fleet
+nix flake init --template github:SWFL-Electronics/hanix-fleet/<full-commit>#default
 cd /srv/authoring/private-hanix-fleet
 ```
 
-Replace sample nodes with self-contained declarations, verified hardware
-profiles and site groups. Reserved role groups are `masters` and `slaves`.
+Use each node's `configuration.nix` imports to select common, one role group,
+and optional custom groups. Keep hardware and host-specific network facts in
+the node file. Group files hold shared services and application enablement.
 
 ## Pin the registry
 

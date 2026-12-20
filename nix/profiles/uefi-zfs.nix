@@ -4,7 +4,7 @@
   options.hanix.hardwareProfile = lib.mkOption {
     type = lib.types.enum [ "uefi-zfs" ];
     default = "uefi-zfs";
-    description = "Explicit hardware profile selected by the node descriptor.";
+    description = "Explicit hardware profile selected by the node configuration.";
   };
 
   config = {

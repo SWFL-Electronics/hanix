@@ -11,9 +11,9 @@ persistent storage.
 | Repository | Responsibility |
 | --- | --- |
 | `hanix` | Core modules, CLI, agent/controller boundaries, deployment, HA and storage contracts |
-| `hanix-fleet` | A private fleet instantiated from the reusable template |
-| `hanix-registry` | Pinned application metadata, provider modules and reference applications |
-| `hanix-portal` | Deferred management UI; not required by the core |
+| `hanix-fleet` | The sole reusable fleet template; private fleets are instantiated from a pinned revision |
+| `hanix-registry` | Thin catalog of independently versioned application flakes |
+| `hanix-portal` | The first registry-managed HaNix application |
 
 The core never contains application-specific scheduling logic. Applications
 declare their contract; HaNix owns eligibility, assignment, readiness and safe
@@ -48,17 +48,16 @@ host for a test target.
 
 ## Create and set up a private fleet
 
-Export the authoring template to an empty destination:
+Instantiate the canonical fleet template at a reviewed immutable revision:
 
 ```sh
-hanix fleet init /path/to/private-hanix-fleet
+nix flake init --template github:SWFL-Electronics/hanix-fleet/<full-commit>#default
 ```
 
-Replace sample node descriptors with self-contained declarations, known
-hardware profiles and site groups. The reserved role groups are `masters` and
-`slaves`; custom groups are ordinary NixOS modules. Keep public keys only in
-the repository and provide private credentials through a runtime secret
-mechanism.
+Set up `groups/common`, one of `groups/masters` or `groups/slaves`, and any
+custom groups from each `nodes/<hostname>/configuration.nix`. Put only
+hostname, hardware and exceptional network facts in node files. Keep private
+credentials encrypted with SOPS and outside the Nix store.
 
 Managed nodes consume an immutable remote flake revision and do not keep a
 fleet checkout. Before enrollment, collect hardware facts read-only, prebuild

@@ -1,5 +1,6 @@
 """Tests for safe deterministic fleet source discovery."""
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -13,19 +14,28 @@ from hanix.fleet import (
 
 
 class TestNodeDiscovery:
-    """Checks accepted and rejected node descriptor paths."""
+    """Checks canonical node-directory discovery and rejection."""
 
-    def test_discovers_sorted_nix_nodes(self, tmp_path: Path) -> None:
-        """Return only valid Nix descriptors in stable order."""
-        (tmp_path / "zeta.nix").touch()
-        (tmp_path / "alpha.nix").touch()
+    def test_discovers_sorted_configured_nodes(self, tmp_path: Path) -> None:
+        """Return valid node directories with configuration.nix in order."""
+        for name in ("zeta", "alpha"):
+            declaration = tmp_path / name / "configuration.nix"
+            declaration.parent.mkdir()
+            declaration.touch()
         (tmp_path / "README.md").touch()
         assert NodeDiscovery().discover(tmp_path) == ("alpha", "zeta")
 
     def test_rejects_invalid_names(self, tmp_path: Path) -> None:
         """Reject names that cannot safely become configuration identifiers."""
-        (tmp_path / "bad_name.nix").touch()
+        (tmp_path / "bad_name").mkdir()
+        (tmp_path / "bad_name" / "configuration.nix").touch()
         with pytest.raises(FleetDiscoveryError):
+            NodeDiscovery().discover(tmp_path)
+
+    def test_rejects_incomplete_node_directories(self, tmp_path: Path) -> None:
+        """Reject node directories without their canonical Nix file."""
+        (tmp_path / "node-a").mkdir()
+        with pytest.raises(FleetDiscoveryError, match="lacks configuration.nix"):
             NodeDiscovery().discover(tmp_path)
 
 
@@ -66,29 +76,42 @@ class TestTemplateInitializer:
 class TestFleetHydrator:
     """Check native node generation and secret redaction."""
 
+    def _prepare_groups(self, destination: Path) -> Path:
+        """Create the canonical role groups used by hydration fixtures."""
+        for group in ("common", "masters", "slaves", "workload"):
+            declaration = destination / "groups" / group / "configuration.nix"
+            declaration.parent.mkdir(parents=True, exist_ok=True)
+            declaration.touch()
+        return destination
+
     def test_writes_node_declaration_without_private_key(self, tmp_path: Path) -> None:
         """Write all public facts while excluding bootstrap credentials."""
         facts = tmp_path / "facts.json"
         facts.write_text(
-            '{"hostname":"master-01","role":"master","groups":[],"address":"192.0.2.10",'
+            '{"hostname":"master-01","role":"master","groups":["workload"],"address":"192.0.2.10",'
             '"prefix_length":24,"interface":"eth0","gateway":"192.0.2.1",'
             '"dns":["192.0.2.1"],"vip":"192.0.2.20","disk":"disk-a",'
             '"host_id":"deadbeef","admin_key":"ssh-ed25519 AAAA",'
             '"node_age_recipient":"age1node","recovery_age_recipient":"age1recovery"}'
         )
-        declaration = FleetHydrator().hydrate(tmp_path / "fleet", facts)
+        destination = self._prepare_groups(tmp_path / "fleet")
+        declaration = FleetHydrator().hydrate(destination, facts)
         content = declaration.read_text()
         assert 'networking.hostName = "master-01"' in content
+        assert 'services.hanix.fleet.address = "192.0.2.10"' in content
+        assert "../../groups/workload/configuration.nix" in content
         assert "admin_key" not in content
         assert "ssh-ed25519 AAAA" in content
-        assert "192.0.2.20" in content
+        assert "192.0.2.20" not in content
+        assert not (declaration.parent / "node-facts.json").exists()
 
     def test_requires_bootstrap_facts(self, tmp_path: Path) -> None:
         """Reject incomplete enrollment input before writing a node."""
         facts = tmp_path / "facts.json"
         facts.write_text('{"hostname":"slave-01","role":"slave"}')
+        destination = self._prepare_groups(tmp_path / "fleet")
         with pytest.raises(FleetDiscoveryError, match="missing string fact: address"):
-            FleetHydrator().hydrate(tmp_path / "fleet", facts)
+            FleetHydrator().hydrate(destination, facts)
 
     def test_generates_host_id_and_rejects_conflicting_replacement(
         self, tmp_path: Path
@@ -103,8 +126,22 @@ class TestFleetHydrator:
             '"recovery_age_recipient":"age1recovery"}'
         )
         destination = tmp_path / "fleet"
+        self._prepare_groups(destination)
         declaration = FleetHydrator().hydrate(destination, facts)
-        assert "host_id" in declaration.read_text()
+        host_id = hashlib.sha256(
+            b"slave-01|192.0.2.11|disk-b", usedforsecurity=False
+        ).hexdigest()[:8]
+        assert f'networking.hostId = "{host_id}"' in declaration.read_text()
         declaration.write_text('networking.hostName = "other";')
         with pytest.raises(FleetDiscoveryError, match="conflicts"):
+            FleetHydrator().hydrate(destination, facts)
+
+    def test_rejects_path_escaping_groups(self, tmp_path: Path) -> None:
+        """Reject custom group names that can escape the groups directory."""
+        facts = tmp_path / "facts.json"
+        facts.write_text(
+            '{"hostname":"slave-01","role":"slave","groups":["../outside"]}'
+        )
+        destination = self._prepare_groups(tmp_path / "fleet")
+        with pytest.raises(FleetDiscoveryError, match="groups must be a list"):
             FleetHydrator().hydrate(destination, facts)

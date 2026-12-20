@@ -41,14 +41,11 @@ is unavailable, deployment stops before activation.
 
 ## Audit and outage simulation
 
-The current HaNix and template flakes contain no flake input sourced from a
-local path, `/home`, `/mnt`, or an internal Forgejo URL; their relative paths
-are only the repositories' own modules and fixtures. The recovery simulation
-is `nix flake check --offline ./template --no-build`, which evaluates the
-locked template using only cached inputs and therefore does not contact
-Forgejo. A real release additionally requires the operator to verify that the
-private fleet's canonical commit and every locked transitive input are present
-at the external source before deploying.
+The reusable fleet template lives only in the pinned `hanix-fleet` repository.
+The private fleet locks its core, registry, SOPS and nixpkgs inputs and does not
+depend on a core-embedded template or a node-side Git checkout. Before a
+rebuild, verify the private fleet's immutable commit and every locked input are
+available from the authorized external source.
 
 No automatic remote changes are performed by this workflow.
 ## Storage backup policy

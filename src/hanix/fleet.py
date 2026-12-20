@@ -13,23 +13,30 @@ class FleetDiscoveryError(ValueError):
 
 
 class NodeDiscovery:
-    """Discovers safe, deterministic Nix node descriptor names."""
+    """Discovers safe, deterministic node configuration directories."""
 
     _name_pattern = re.compile(r"^[a-z][a-z0-9-]*[a-z0-9]$|^[a-z]$")
 
     def discover(self, directory: Path) -> tuple[str, ...]:
-        """Return sorted node identifiers from a local `nodes` directory."""
+        """Return node names whose directories contain configuration.nix."""
         if not directory.is_dir():
             raise FleetDiscoveryError(f"node directory is missing: {directory}")
         names: list[str] = []
         for path in sorted(directory.iterdir(), key=lambda item: item.name):
             if path.is_symlink():
-                raise FleetDiscoveryError(f"symlink is not a node descriptor: {path}")
-            if path.suffix != ".nix":
+                raise FleetDiscoveryError(f"invalid node entry: {path}")
+            if path.name == "README.md" and path.is_file():
                 continue
-            name = path.stem
+            if not path.is_dir():
+                raise FleetDiscoveryError(f"invalid node entry: {path}")
+            name = path.name
             if not self._name_pattern.fullmatch(name):
                 raise FleetDiscoveryError(f"invalid node identifier: {name}")
+            declaration = path / "configuration.nix"
+            if declaration.is_symlink() or not declaration.is_file():
+                raise FleetDiscoveryError(
+                    f"node directory lacks configuration.nix: {path}"
+                )
             names.append(name)
         return tuple(names)
 
@@ -81,9 +88,14 @@ class FleetHydrator:
             raise FleetDiscoveryError("hostname is not a safe node identifier")
         groups = facts.get("groups", [])
         if not isinstance(groups, list) or any(
-            not isinstance(item, str) for item in groups
+            not isinstance(item, str)
+            or not NodeDiscovery._name_pattern.fullmatch(item)
+            or item in {"common", "masters", "slaves"}
+            for item in groups
         ):
             raise FleetDiscoveryError("groups must be a list of names")
+        if len(groups) != len(set(groups)):
+            raise FleetDiscoveryError("groups must not contain duplicates")
         address = self._required(facts, "address")
         interface = self._required(facts, "interface")
         for field in ("gateway", "vip", "disk", "admin_key"):
@@ -99,6 +111,11 @@ class FleetHydrator:
         if not isinstance(facts.get("dns"), list) or not facts["dns"]:
             raise FleetDiscoveryError("dns must be a non-empty list")
         declaration = destination / "nodes" / hostname / "configuration.nix"
+        role_group = "masters" if role == "master" else "slaves"
+        for group in ("common", role_group, *groups):
+            group_file = destination / "groups" / group / "configuration.nix"
+            if group_file.is_symlink() or not group_file.is_file():
+                raise FleetDiscoveryError(f"fleet group is missing: {group}")
         declaration.parent.mkdir(parents=True, exist_ok=True)
         if declaration.exists():
             existing = declaration.read_text(encoding="utf-8")
@@ -106,7 +123,6 @@ class FleetHydrator:
                 raise FleetDiscoveryError(
                     f"existing declaration conflicts with {hostname}"
                 )
-        role_group = "masters" if role == "master" else "slaves"
         custom_imports = "\n".join(
             f"    ../../groups/{group}/configuration.nix" for group in groups
         )
@@ -116,28 +132,23 @@ class FleetHydrator:
         )
         if custom_imports:
             imports += f"\n{custom_imports}"
-        public_facts = {
-            key: value
-            for key, value in facts.items()
-            if key not in {"admin_key", "credential"}
-        }
-        public_facts["host_id"] = host_id
         admin_key = self._required(facts, "admin_key")
-        serialized_facts = json.dumps(json.dumps(public_facts, sort_keys=True))
+        if "\n" in admin_key or not admin_key.startswith("ssh-"):
+            raise FleetDiscoveryError("admin_key must be one SSH public key")
         text = (
             "{ ... }:\n\n{\n"
             f"  imports = [\n{imports}\n  ];\n\n"
             f'  networking.hostName = "{hostname}";\n'
+            f'  services.hanix.fleet.address = "{address}";\n'
             f'  networking.hostId = "{host_id}";\n'
             '  fileSystems."/" = { device = "zroot/root"; fsType = "zfs"; };\n'
             f'  boot.loader.grub.devices = [ "{facts["disk"]}" ];\n'
             '  users.users.moss = { isNormalUser = true; extraGroups = [ "wheel" ]; '
             f'openssh.authorizedKeys.keys = [ "{admin_key}" ]; }};\n'
             '  security.sudo.wheelNeedsPassword = false;\n'
-            f'  networking.interfaces."{interface}".ipv4.addresses = [\n'
+            f'  networking.interfaces.{json.dumps(interface)}.ipv4.addresses = [\n'
             f'    {{ address = "{address}"; prefixLength = {self._prefix(facts)}; }}\n'
             "  ];\n"
-            f'  environment.etc."hanix/node-facts.json".text = {serialized_facts};\n'
             "}\n"
         )
         declaration.write_text(text, encoding="utf-8")
