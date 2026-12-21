@@ -268,6 +268,11 @@ class ControllerDaemon:
             if current.get("desiredState") == "revoking":
                 if not self._release_proven(instance, current, records, now):
                     return
+                if current_raw is None or not self._client.delete_assignment_if_leader(
+                    key, current_raw, self._leader.session_id
+                ):
+                    return
+                current_raw = None
             elif (
                 identities.get(cast(str, current.get("node_id")), {}).get("maintenance")
                 is True

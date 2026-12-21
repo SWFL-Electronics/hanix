@@ -183,6 +183,22 @@ class EtcdClient:
         )
         return bool(success)
 
+    def delete_assignment_if_leader(
+        self, key: str, expected: bytes, leadership_session: str
+    ) -> bool:
+        """Delete one released assignment only under the same leader and value."""
+        client = self._require_client()
+        success, _ = client.transaction(
+            compare=[
+                client.transactions.value(key) == expected,
+                client.transactions.value("/hanix/v1/leadership/controller")
+                == leadership_session,
+            ],
+            success=[client.transactions.delete(key)],
+            failure=[],
+        )
+        return bool(success)
+
     def watch(self, prefix: str, revision: int = 0) -> Iterator[EtcdEvent]:
         """Yield prefix events from a requested revision for reconnect callers."""
         client = self._require_client()

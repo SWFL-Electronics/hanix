@@ -52,6 +52,16 @@ class MemoryClient:
         self.values[owner_key] = value.encode()
         return True
 
+    def delete_assignment_if_leader(
+        self, key: str, expected: bytes, session: str
+    ) -> bool:
+        """Delete only the exact released assignment under the leader fence."""
+        del session
+        if self.values.get(key) != expected:
+            return False
+        self.values.pop(key, None)
+        return True
+
 
 class FakeLeader:
     """Supply the current leadership fence to assignment writes."""
