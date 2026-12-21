@@ -281,6 +281,11 @@ class ControllerDaemon:
             ):
                 self._revoke(instance, current_raw, current, "node draining", now)
                 return
+            elif current.get("specDigest") != app.get("specDigest"):
+                self._revoke(
+                    instance, current_raw, current, "application spec changed", now
+                )
+                return
             elif self._assignment_healthy(instance, current, records, now):
                 refreshed = {**current, "expiresAt": now + self._interval * 3}
                 self._replace_assignment(key, current_raw, refreshed)

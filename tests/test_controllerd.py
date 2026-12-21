@@ -435,6 +435,58 @@ class TestControllerReconciliation:
             "web", assignment, daemon._client.records, 100
         )
 
+    def test_changed_application_spec_releases_old_owner_before_replacement(
+        self,
+    ) -> None:
+        """Never retain an old version when the accepted spec changes."""
+        snapshot = self._snapshot()
+        daemon = self._daemon(snapshot)
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 4,
+            "specDigest": "digest",
+            "desiredState": "running",
+            "expiresAt": 130,
+        }
+        key = "/hanix/v1/assignments/web"
+        daemon._client.values[key] = json.dumps(assignment).encode()
+        app = {**self._app(), "specDigest": "new-digest"}
+        installed = {
+            "slave-a": {"web": {"specDigest": "new-digest"}},
+            "slave-b": {"web": {"specDigest": "new-digest"}},
+        }
+        arguments = (
+            "web",
+            app,
+            "a" * 40,
+            {"slave-a": {"role": "slave"}, "slave-b": {"role": "slave"}},
+            {"slave-a": "boot-a", "slave-b": "boot-b"},
+            installed,
+            snapshot,
+            100,
+        )
+        daemon._reconcile_application(*arguments)
+        assert json.loads(daemon._client.values[key])["desiredState"] == "revoking"
+
+        proof = {
+            "released": True,
+            "sessionId": "boot-a",
+            "ownerSessionId": "boot-a",
+            "generation": 4,
+            "observedAt": 100,
+        }
+        released = tuple(
+            (record_key, value)
+            for record_key, value in snapshot
+            if record_key != "/hanix/v1/nodes/slave-a/apps/web"
+        ) + (("/hanix/v1/nodes/slave-a/apps/web", json.dumps(proof).encode()),)
+        daemon._reconcile_application(*arguments[:-2], released, 101)
+        replacement = json.loads(daemon._client.values[key])
+        assert replacement["specDigest"] == "new-digest"
+        assert replacement["node_id"] == "slave-b"
+
     def test_dependencies_require_fresh_healthy_provider(self) -> None:
         """Reject missing and stale provider status before assigning a consumer."""
         daemon = self._daemon(())
