@@ -425,7 +425,7 @@ class RemoteActivationManager:
 
     def _wait_for_activation(self, request: RemoteActivationRequest) -> str:
         """Wait for systemd activation to publish the requested current system."""
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             active = self._remote(
                 request, "readlink -f /run/current-system"
