@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Protocol, cast
 
@@ -411,9 +412,7 @@ class RemoteActivationManager:
                 request,
                 f"sudo -n {shlex.quote(switch)} switch",
             )
-            active = self._remote(request, "readlink -f /run/current-system").strip()
-            if active != request.staged_system:
-                raise PrebuildError("target did not activate the requested generation")
+            active = self._wait_for_activation(request)
         except PrebuildError:
             self._set_profile(request, request.previous_system)
             rollback = request.previous_system + "/bin/switch-to-configuration"
@@ -423,6 +422,18 @@ class RemoteActivationManager:
             )
             raise
         return active
+
+    def _wait_for_activation(self, request: RemoteActivationRequest) -> str:
+        """Wait for systemd activation to publish the requested current system."""
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            active = self._remote(
+                request, "readlink -f /run/current-system"
+            ).strip()
+            if active == request.staged_system:
+                return active
+            time.sleep(0.5)
+        raise PrebuildError("target did not activate the requested generation")
 
     def rollback(self, request: RemoteActivationRequest) -> str:
         """Restore the recorded previous system only from the expected target."""

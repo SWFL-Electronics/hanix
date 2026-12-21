@@ -211,6 +211,34 @@ class TestRemoteActivationManager:
         assert "switch-to-configuration switch" in runner.calls[3][-1]
         assert runner.calls[4][-1] == "readlink -f /run/current-system"
 
+    def test_waits_for_current_system_to_follow_activation(self) -> None:
+        """Allow activation to publish the new symlink after systemd returns."""
+        class DelayedRemoteRunner(RemoteRunner):
+            def __init__(self) -> None:
+                super().__init__()
+                self.pending_reads = 2
+
+            def run(self, arguments: tuple[str, ...]) -> str:
+                self.calls.append(arguments)
+                if arguments[0] == "ssh" and "switch-to-configuration" in arguments[-1]:
+                    self.target = "/nix/store/" + "a" * 32 + "-new-system"
+                    return ""
+                if arguments[0] == "ssh" and arguments[-1].startswith("readlink"):
+                    if self.pending_reads:
+                        self.pending_reads -= 1
+                        return self.active
+                    self.active = self.target
+                    return self.active
+                return ""
+
+        runner = DelayedRemoteRunner()
+        target = "/nix/store/" + "a" * 32 + "-new-system"
+        previous = "/nix/store/" + "b" * 32 + "-old-system"
+        active = RemoteActivationManager(runner).activate(
+            RemoteActivationRequest("192.0.2.11", "moss", target, previous, True)
+        )
+        assert active == target
+
     def test_rejects_changed_generation_before_activation(self) -> None:
         """Prevent a stale plan from replacing a different active system."""
         runner = RemoteRunner()
