@@ -76,3 +76,17 @@ class TestLeaderElector:
         lease = client.leases[0]
         elector.release()
         assert lease.revoked
+
+    def test_release_tolerates_expired_lease(self) -> None:
+        """Allow shutdown after etcd already expired the leadership lease."""
+        client = FakeClient()
+
+        def revoke_expired(_lease: FakeLease) -> None:
+            raise RuntimeError("requested lease not found")
+
+        client.revoke_lease = revoke_expired  # type: ignore[method-assign]
+        elector = LeaderElector(client, "controller-a", "session-a")
+        assert elector.acquire()
+        elector.release()
+        with pytest.raises(RuntimeError, match="does not hold leadership"):
+            _ = elector.lease

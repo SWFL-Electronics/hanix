@@ -79,6 +79,11 @@ class LeaderElector:
 
     def release(self) -> None:
         """Release leadership so a replacement can acquire it immediately."""
-        if self._lease is not None:
-            self._client.revoke_lease(self._lease)
-            self._lease = None
+        lease, self._lease = self._lease, None
+        if lease is not None:
+            try:
+                self._client.revoke_lease(lease)
+            except Exception:
+                # Expired or already revoked leases need no further cleanup.
+                # In particular, shutdown must not mask the leadership error.
+                pass
