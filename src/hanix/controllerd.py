@@ -359,6 +359,7 @@ class ControllerDaemon:
             "expiresAt": now + self._interval * 3,
             "startupTimeout": app.get("startupTimeout", 30),
             "unit": app.get("mainUnit"),
+            "units": app.get("units", [app.get("mainUnit")]),
         }
         if not self._replace_assignment(key, current_raw, assignment):
             return
@@ -516,7 +517,7 @@ class ControllerDaemon:
                     return False
                 break
         observed_at = proof.get("observedAt") if isinstance(proof, dict) else None
-        return (
+        generation_bound_release = (
             isinstance(proof, dict)
             and proof.get("released") is True
             and proof.get("ownerSessionId") == assignment.get("session_id")
@@ -525,6 +526,49 @@ class ControllerDaemon:
             and isinstance(observed_at, (int, float))
             and now - observed_at <= self._interval * 3
         )
+        if generation_bound_release:
+            return True
+        if (
+            not isinstance(proof, dict)
+            or proof.get("fenced") is not True
+            or proof.get("sessionId") != node_session
+            or proof.get("specDigest") != assignment.get("specDigest")
+            or not isinstance(observed_at, (int, float))
+            or now - observed_at > self._interval * 3
+        ):
+            return False
+        units = assignment.get("units")
+        if not isinstance(units, list):
+            units = [assignment.get("unit")]
+        declared_units = [unit for unit in units if isinstance(unit, str) and unit]
+        if not declared_units:
+            return False
+        for unit in declared_units:
+            raw_unit_proof = next(
+                (
+                    raw
+                    for key, raw in records
+                    if key == f"/hanix/v1/nodes/{node}/units/{unit}"
+                ),
+                None,
+            )
+            try:
+                unit_proof = json.loads(raw_unit_proof) if raw_unit_proof else None
+            except json.JSONDecodeError:
+                return False
+            if not isinstance(unit_proof, dict):
+                return False
+            unit_observed = unit_proof.get("observedAt")
+            if not (
+                unit_proof.get("fenced") is True
+                and unit_proof.get("activeState") in {"inactive", "dead", "failed"}
+                and unit_proof.get("sessionId") == node_session
+                and unit_proof.get("specDigest") == assignment.get("specDigest")
+                and isinstance(unit_observed, (int, float))
+                and now - unit_observed <= self._interval * 3
+            ):
+                return False
+        return True
 
     def _session_records(
         self, records: tuple[tuple[str, bytes], ...]

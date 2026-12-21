@@ -469,6 +469,90 @@ class TestControllerReconciliation:
             "web", assignment, daemon._client.records, 100
         )
 
+    def test_systemd_inactive_unit_proves_fenced_old_owner(self) -> None:
+        """Require fresh current-session systemd proof for session recovery."""
+        daemon = self._daemon(
+            (
+                ("/hanix/v1/nodes/slave-a/session/new-boot", b"1"),
+                (
+                    "/hanix/v1/nodes/slave-a/apps/web",
+                    json.dumps(
+                        {
+                            "fenced": True,
+                            "sessionId": "new-boot",
+                            "specDigest": "digest",
+                            "observedAt": 100,
+                        }
+                    ).encode(),
+                ),
+                (
+                    "/hanix/v1/nodes/slave-a/units/web.service",
+                    json.dumps(
+                        {
+                            "fenced": True,
+                            "activeState": "inactive",
+                            "sessionId": "new-boot",
+                            "specDigest": "digest",
+                            "observedAt": 100,
+                        }
+                    ).encode(),
+                ),
+            )
+        )
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "old-boot",
+            "generation": 4,
+            "specDigest": "digest",
+            "unit": "web.service",
+            "desiredState": "revoking",
+        }
+        assert daemon._release_proven("web", assignment, daemon._client.records, 100)
+
+    def test_systemd_inactive_unit_is_required_for_new_session_proof(self) -> None:
+        """Reject session recovery if systemd still reports a running unit."""
+        daemon = self._daemon(
+            (
+                ("/hanix/v1/nodes/slave-a/session/new-boot", b"1"),
+                (
+                    "/hanix/v1/nodes/slave-a/apps/web",
+                    json.dumps(
+                        {
+                            "fenced": True,
+                            "sessionId": "new-boot",
+                            "specDigest": "digest",
+                            "observedAt": 100,
+                        }
+                    ).encode(),
+                ),
+                (
+                    "/hanix/v1/nodes/slave-a/units/web.service",
+                    json.dumps(
+                        {
+                            "fenced": False,
+                            "activeState": "active",
+                            "sessionId": "new-boot",
+                            "specDigest": "digest",
+                            "observedAt": 100,
+                        }
+                    ).encode(),
+                ),
+            )
+        )
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "old-boot",
+            "generation": 4,
+            "specDigest": "digest",
+            "unit": "web.service",
+            "desiredState": "revoking",
+        }
+        assert not daemon._release_proven(
+            "web", assignment, daemon._client.records, 100
+        )
+
     def test_changed_application_spec_releases_old_owner_before_replacement(
         self,
     ) -> None:

@@ -216,6 +216,7 @@ class AgentDaemon:
                     started_at = time.monotonic()
                 unit_ready: list[bool] = []
                 unit_released: list[bool] = []
+                unit_fenced: list[bool] = []
                 unit_failed: list[bool] = []
                 for unit in cast(list[str], app["units"]):
                     try:
@@ -259,6 +260,9 @@ class AgentDaemon:
                         unit_released.append(
                             not owns and state.active in {"inactive", "dead", "failed"}
                         )
+                        unit_fenced.append(
+                            not owns and state.active in {"inactive", "dead", "failed"}
+                        )
                         unit_failed.append(
                             state.active == "failed"
                             or state.result not in ("success", "unknown", "")
@@ -283,11 +287,14 @@ class AgentDaemon:
                                 "generation", self._generations.get(instance)
                             ),
                             "released": not owns and state.active == "inactive",
+                            "fenced": not owns
+                            and state.active in {"inactive", "dead", "failed"},
                             "specDigest": app["specDigest"],
                         }
                     except Exception as error:
                         unit_ready.append(False)
                         unit_released.append(False)
+                        unit_fenced.append(False)
                         unit_failed.append(True)
                         observation = {
                             "activeState": "unknown",
@@ -302,6 +309,7 @@ class AgentDaemon:
                                 "generation", self._generations.get(instance)
                             ),
                             "released": not owns,
+                            "fenced": False,
                             "specDigest": app["specDigest"],
                         }
                     self._client.put(
@@ -340,6 +348,9 @@ class AgentDaemon:
                             "released": not owns
                             and bool(unit_released)
                             and all(unit_released),
+                            "fenced": not owns
+                            and bool(unit_fenced)
+                            and all(unit_fenced),
                             "specDigest": app["specDigest"],
                         },
                         sort_keys=True,
