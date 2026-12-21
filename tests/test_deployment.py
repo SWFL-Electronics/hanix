@@ -199,13 +199,13 @@ class TestRemoteActivationManager:
             RemoteActivationRequest("192.0.2.11", "moss", target, previous, True)
         )
         assert active == target
-        assert runner.calls[1] == (
-            "nix",
-            "copy",
-            "--to",
-            "ssh://moss@192.0.2.11",
-            target,
+        assert runner.calls[1][0:4] == ("bash", "-o", "pipefail", "-c")
+        assert "nix-store --query --requisites" in runner.calls[1][4]
+        assert (
+            "sudo -n /run/current-system/sw/bin/nix-store --import"
+            in runner.calls[1][4]
         )
+        assert "moss@192.0.2.11" in runner.calls[1][4]
         assert runner.calls[0][1:3] == ("-o", "BatchMode=yes")
 
     def test_rejects_changed_generation_before_activation(self) -> None:

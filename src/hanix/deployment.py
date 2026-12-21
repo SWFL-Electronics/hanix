@@ -387,11 +387,23 @@ class RemoteActivationManager:
     def activate(self, request: RemoteActivationRequest) -> str:
         """Copy, switch, verify and recover the exact target generation."""
         self._validate(request)
-        destination = f"ssh://{request.user}@{request.target}"
         current = self._remote(request, "readlink -f /run/current-system").strip()
         if current != request.previous_system:
             raise PrebuildError("target system changed after the deployment plan")
-        self._runner.run(("nix", "copy", "--to", destination, request.staged_system))
+        export = (
+            "nix-store --export $(nix-store --query --requisites "
+            f"{shlex.quote(request.staged_system)})"
+        )
+        import_command = (
+            "ssh -o BatchMode=yes "
+            f"{shlex.quote(request.user + '@' + request.target)} "
+            + shlex.quote(
+                "sudo -n /run/current-system/sw/bin/nix-store --import >/dev/null"
+            )
+        )
+        self._runner.run(
+            ("bash", "-o", "pipefail", "-c", f"{export} | {import_command}")
+        )
         switch = f"{request.staged_system}/bin/switch-to-configuration"
         try:
             self._remote(
