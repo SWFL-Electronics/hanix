@@ -110,6 +110,8 @@ class TestStorageValidator:
         local_fallback = (MountIdentity("/", "/dev/vda1", "ext4"),)
 
         assert verifier.verify(("/srv/hanix/apps/web",), expected, correct)
+        nfs_alias = (MountIdentity("/srv/hanix", "192.0.2.1:/", "nfs"),)
+        assert verifier.verify(("/srv/hanix/apps/web",), nfs_alias, correct)
         assert not verifier.verify(("/srv/hanix/apps/web",), expected, wrong_source)
         assert not verifier.verify(("/srv/hanix/apps/web",), expected, local_fallback)
 

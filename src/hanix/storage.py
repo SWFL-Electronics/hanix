@@ -217,10 +217,17 @@ class StorageMountVerifier:
                 wanted is None
                 or actual is None
                 or wanted.filesystem not in {"zfs", "nfs", "nfs4"}
-                or actual != wanted
+                or actual.mount_path != wanted.mount_path
+                or actual.source != wanted.source
+                or self._filesystem_type(actual.filesystem)
+                != self._filesystem_type(wanted.filesystem)
             ):
                 return False
         return True
+
+    def _filesystem_type(self, filesystem: str) -> str:
+        """Normalize Linux's NFS aliases while preserving storage identity."""
+        return "nfs" if filesystem in {"nfs", "nfs4"} else filesystem
 
     def _covering_mount(
         self, path: PurePosixPath, mounts: tuple[MountIdentity, ...]
