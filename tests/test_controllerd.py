@@ -353,6 +353,44 @@ class TestControllerReconciliation:
         moved = json.loads(daemon._client.values[key])
         assert moved["node_id"] == "slave-b"
 
+    def test_released_durable_owner_recovers_when_assignment_expired(self) -> None:
+        """Reassign an owner record after its revoked assignment expires."""
+        daemon = self._daemon(self._snapshot())
+        owner = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "old-boot",
+            "generation": 4,
+            "desiredState": "revoking",
+        }
+        key = "/hanix/v1/owners/web"
+        daemon._client.values[key] = json.dumps(owner).encode()
+        proof = {
+            "released": True,
+            "sessionId": "old-boot",
+            "generation": 4,
+            "observedAt": 100,
+        }
+        snapshot = self._snapshot() + (
+            ("/hanix/v1/nodes/slave-a/apps/web", json.dumps(proof).encode()),
+        )
+        daemon._reconcile_application(
+            "web",
+            self._app(),
+            "a" * 40,
+            {"slave-a": {"role": "slave"}, "slave-b": {"role": "slave"}},
+            {"slave-a": "boot-a", "slave-b": "boot-b"},
+            {
+                "slave-a": {"web": {"specDigest": "digest"}},
+                "slave-b": {"web": {"specDigest": "digest"}},
+            },
+            snapshot,
+            100,
+        )
+        assignment = json.loads(daemon._client.values["/hanix/v1/assignments/web"])
+        assert assignment["node_id"] == "slave-b"
+        assert assignment["generation"] == 5
+
     def test_legacy_release_requires_matching_fenced_generation(self) -> None:
         """Accept an SSH fence only for the exact old owner generation."""
         daemon = self._daemon(())
