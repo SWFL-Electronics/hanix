@@ -201,6 +201,40 @@ class TestControllerReconciliation:
         assert assignment["specDigest"] == "digest"
         assert assignment["expiresAt"] == 130
 
+    def test_healthy_assignment_publishes_healthy_application_state(self) -> None:
+        """Publish live healthy status after matching owner readiness."""
+        daemon = self._daemon(self._snapshot())
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 1,
+            "specDigest": "digest",
+            "desiredState": "running",
+            "expiresAt": 130,
+        }
+        daemon._client.values["/hanix/v1/assignments/web"] = json.dumps(
+            assignment
+        ).encode()
+        daemon._reconcile_application(
+            "web",
+            self._app(),
+            "a" * 40,
+            {},
+            {},
+            {},
+            self._snapshot(),
+            100,
+        )
+        status = json.loads(daemon._client.values["/hanix/v1/apps/web/status"])
+        assert status == {
+            "generation": 1,
+            "nodeId": "slave-a",
+            "observedAt": 100,
+            "specDigest": "digest",
+            "state": "healthy",
+        }
+
     def test_live_loop_consumes_desired_and_installed_manifests(self) -> None:
         """Schedule app IDs and digests from accepted etcd manifests."""
         snapshot = self._snapshot()
@@ -548,5 +582,20 @@ class TestControllerReconciliation:
             self._snapshot(),
             100,
         )
-        blocked = json.loads(daemon._client.values["/hanix/v1/apps/web/status"])
-        assert blocked["state"] == "blocked"
+        failed = json.loads(daemon._client.values["/hanix/v1/apps/web/status"])
+        assert failed["state"] == "failed"
+        assert failed["reason"] == "all eligible nodes failed; retry cooldown active"
+        daemon._reconcile_application(
+            "web",
+            self._app(),
+            "a" * 40,
+            {"slave-a": {"role": "slave"}, "slave-b": {"role": "slave"}},
+            {"slave-a": "boot-a", "slave-b": "boot-b"},
+            {
+                "slave-a": {"web": {"specDigest": "digest"}},
+                "slave-b": {"web": {"specDigest": "digest"}},
+            },
+            self._snapshot(),
+            130,
+        )
+        assert "/hanix/v1/assignments/web" in daemon._client.values

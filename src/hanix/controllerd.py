@@ -289,6 +289,19 @@ class ControllerDaemon:
             elif self._assignment_healthy(instance, current, records, now):
                 refreshed = {**current, "expiresAt": now + self._interval * 3}
                 self._replace_assignment(key, current_raw, refreshed)
+                self._client.put(
+                    f"/hanix/v1/apps/{instance}/status",
+                    json.dumps(
+                        {
+                            "state": "healthy",
+                            "nodeId": current.get("node_id"),
+                            "generation": current.get("generation"),
+                            "specDigest": current.get("specDigest"),
+                            "observedAt": now,
+                        },
+                        sort_keys=True,
+                    ),
+                )
                 return
             else:
                 self._record_failure(instance, current, records, now)
@@ -300,25 +313,33 @@ class ControllerDaemon:
         eligible = cast(list[str], app.get("eligibleNodes", []))
         candidates = self._rank_eligible_nodes(identities, sessions, records)
         digest = app.get("specDigest")
+        eligible_installed = [
+            node
+            for node in candidates
+            if node in eligible
+            and isinstance(digest, str)
+            and installed.get(node, {}).get(instance, {}).get("specDigest") == digest
+        ]
         next_node = next(
             (
                 node
-                for node in candidates
-                if node in eligible
-                and isinstance(digest, str)
-                and installed.get(node, {}).get(instance, {}).get("specDigest")
-                == digest
-                and not self._failed_for_spec(instance, node, digest, now)
+                for node in eligible_installed
+                if not self._failed_for_spec(instance, node, cast(str, digest), now)
             ),
             None,
         )
         if next_node is None:
+            exhausted = bool(eligible_installed)
             self._client.put(
                 f"/hanix/v1/apps/{instance}/status",
                 json.dumps(
                     {
-                        "state": "blocked",
-                        "reason": "no eligible installed node",
+                        "state": "failed" if exhausted else "blocked",
+                        "reason": (
+                            "all eligible nodes failed; retry cooldown active"
+                            if exhausted
+                            else "no eligible installed node"
+                        ),
                         "specDigest": digest,
                         "observedAt": now,
                     },
@@ -530,7 +551,9 @@ class ControllerDaemon:
                 f"/hanix/v1/apps/{instance}/status",
                 json.dumps(
                     {
-                        "state": "failing_over",
+                        "state": (
+                            "unhealthy" if reason == "unhealthy" else "failing_over"
+                        ),
                         "reason": reason,
                         "generation": assignment.get("generation"),
                         "observedAt": now,
