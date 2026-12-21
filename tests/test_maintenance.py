@@ -185,6 +185,25 @@ class TestNodeDrainCoordinator:
                 "slave-a", "192.0.2.11", "moss", ("web.service",)
             )
 
+    def test_stale_installed_manifest_uses_legacy_remote_proof(self) -> None:
+        """Do not trust etcd installed data from a different active generation."""
+        client = DrainClient()
+        client.values["/hanix/v1/installed/slave-a"] = json.dumps(
+            {
+                "systemRevision": "new-system",
+                "applications": [{"units": ["web.service"]}],
+            }
+        ).encode()
+        fencer = FakeFencer()
+        request = NodeDrainCoordinator(client, fencer, timeout=0.1).begin(
+            "slave-a",
+            "192.0.2.11",
+            "moss",
+            ("web.service",),
+            active_system="/nix/store/" + "a" * 32 + "-old-system",
+        )
+        assert request.legacy_idle
+
     def test_legacy_owner_is_fenced_after_controller_revokes_it(self) -> None:
         """Publish matching release proof only after strict remote fencing."""
         client = DrainClient()

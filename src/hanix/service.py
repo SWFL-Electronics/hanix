@@ -140,7 +140,11 @@ class DeploymentService:
             if self._maintenance is not None:
                 units = self._staged_units(staged.system_path, inputs.node)
                 drain = self._maintenance.begin(
-                    inputs.node, inputs.target, inputs.user, units
+                    inputs.node,
+                    inputs.target,
+                    inputs.user,
+                    units,
+                    active_system=inputs.previous_generation,
                 )
                 self._maintenance.wait(drain)
             self._operations.transition(inputs.operation_id, "activating", self._now())

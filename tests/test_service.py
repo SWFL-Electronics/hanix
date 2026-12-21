@@ -65,8 +65,16 @@ class RecordingMaintenance:
         self.events: list[str] = []
         self.fail_drain = False
 
-    def begin(self, node_id: str, target: str, user: str, units: tuple[str, ...]):
+    def begin(
+        self,
+        node_id: str,
+        target: str,
+        user: str,
+        units: tuple[str, ...],
+        active_system: str | None = None,
+    ):
         """Begin only after strict SSH has read the current generation."""
+        assert active_system is not None
         assert any(
             call[-1] == "readlink -f /run/current-system" for call in self.runner.calls
         )

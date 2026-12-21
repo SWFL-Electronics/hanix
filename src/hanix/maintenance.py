@@ -1,6 +1,7 @@
 """Maintenance and rebuild safety decisions for singleton ownership."""
 
 import json
+import os
 import re
 import shlex
 import time
@@ -193,12 +194,19 @@ class NodeDrainCoordinator:
         target: str = "",
         user: str = "moss",
         target_units: tuple[str, ...] = (),
+        active_system: str | None = None,
     ) -> DrainRequest:
         """Lease a maintenance request after reading the installed app contract."""
         if not self._node_id.fullmatch(node_id):
             raise MaintenanceError("node identity is invalid")
         installed_raw = self._client.get(f"/hanix/v1/installed/{node_id}")
         legacy = installed_raw is None
+        if installed_raw is not None and active_system is not None:
+            try:
+                installed = cast(dict[str, object], json.loads(installed_raw))
+            except (json.JSONDecodeError, TypeError) as error:
+                raise MaintenanceError("installed node manifest is invalid") from error
+            legacy = installed.get("systemRevision") != os.path.basename(active_system)
         if legacy:
             units = set(target_units)
         else:
