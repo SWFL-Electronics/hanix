@@ -104,6 +104,7 @@ class TestControllerReconciliation:
             "ready": not failed,
             "released": failed,
             "sessionId": "boot-a",
+            "ownerSessionId": "boot-a",
             "generation": 1,
             "specDigest": "digest",
             "observedAt": 100,
@@ -332,6 +333,7 @@ class TestControllerReconciliation:
         proof = {
             "released": True,
             "sessionId": "boot-a",
+            "ownerSessionId": "boot-a",
             "generation": 4,
             "observedAt": 100,
         }
@@ -367,13 +369,16 @@ class TestControllerReconciliation:
         daemon._client.values[key] = json.dumps(owner).encode()
         proof = {
             "released": True,
-            "sessionId": "old-boot",
+            "sessionId": "boot-a",
+            "ownerSessionId": "old-boot",
             "generation": 4,
             "observedAt": 100,
         }
-        snapshot = self._snapshot() + (
-            ("/hanix/v1/nodes/slave-a/apps/web", json.dumps(proof).encode()),
-        )
+        snapshot = tuple(
+            (record_key, value)
+            for record_key, value in self._snapshot()
+            if record_key != "/hanix/v1/nodes/slave-a/apps/web"
+        ) + (("/hanix/v1/nodes/slave-a/apps/web", json.dumps(proof).encode()),)
         daemon._reconcile_application(
             "web",
             self._app(),
@@ -404,6 +409,7 @@ class TestControllerReconciliation:
         proof = {
             "released": True,
             "sessionId": "old-boot",
+            "ownerSessionId": "old-boot",
             "generation": 4,
             "observedAt": 100,
         }
@@ -414,6 +420,20 @@ class TestControllerReconciliation:
             ("/hanix/v1/nodes/slave-a/apps/web", json.dumps(stale).encode()),
         )
         assert not daemon._release_proven("web", assignment, stale_records, 100)
+
+    def test_changed_agent_session_alone_does_not_prove_release(self) -> None:
+        """Keep failover blocked until the old service is stopped or fenced."""
+        daemon = self._daemon((("/hanix/v1/nodes/slave-a/session/new-boot", b"1"),))
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "old-boot",
+            "generation": 4,
+            "desiredState": "revoking",
+        }
+        assert not daemon._release_proven(
+            "web", assignment, daemon._client.records, 100
+        )
 
     def test_dependencies_require_fresh_healthy_provider(self) -> None:
         """Reject missing and stale provider status before assigning a consumer."""

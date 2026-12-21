@@ -56,6 +56,7 @@ class AgentDaemon:
         self._generations: dict[str, int] = {}
         self._started_at: dict[str, float] = {}
         self._requested: set[tuple[str, int, str]] = set()
+        self._ready: set[str] = set()
 
     def run(self) -> None:
         """Connect, register, and renew the lease in a bounded loop."""
@@ -63,11 +64,37 @@ class AgentDaemon:
         self._session_id = self._heartbeat.register()
         self._publish_installed_manifest()
         while True:
-            self._publish_observations()
-            asyncio.run(self._reconcile_applications())
-            self._sync_caddy_routes()
-            time.sleep(self._interval)
-            self._heartbeat.heartbeat()
+            try:
+                self._publish_observations()
+                asyncio.run(self._reconcile_applications())
+                self._sync_caddy_routes()
+                time.sleep(self._interval)
+                self._heartbeat.heartbeat()
+            except Exception:
+                asyncio.run(self._stop_installed_applications())
+                raise
+
+    async def _stop_installed_applications(self) -> None:
+        """Stop managed workloads if coordination state cannot be refreshed."""
+        manifest = InstalledManifestReader().read(
+            self._manifest_directory, self._hostname, self._system_revision()
+        )
+        units = {
+            unit
+            for app in manifest.applications
+            for unit in cast(list[str], app["units"])
+        }
+        bus = MessageBus(bus_type=BusType.SYSTEM)
+        backend = DbusSystemdBackend(bus)
+        await backend.connect()
+        adapter = SystemdAdapter(units, backend)
+        try:
+            for unit in units:
+                state = await adapter.state(unit)
+                if state.active not in ("inactive", "dead"):
+                    await adapter.stop(unit)
+        finally:
+            bus.disconnect()  # type: ignore[no-untyped-call]
 
     def _publish_installed_manifest(self) -> None:
         """Publish this generation's installed specs separately from liveness."""
@@ -184,11 +211,16 @@ class AgentDaemon:
                             )
                         )
                         port = app.get("port")
+                        is_main = unit == app.get("mainUnit")
                         ready = (
                             owns
                             and state.active == "active"
-                            and ReadinessChecker(policy).check(
-                                port=cast(int | None, port), path="/health"
+                            and (
+                                not is_main
+                                or ReadinessChecker(policy).check(
+                                    port=cast(int | None, port),
+                                    path=cast(str, app.get("readinessPath", "/health")),
+                                )
                             )
                         )
                         timed_out = (
@@ -212,10 +244,15 @@ class AgentDaemon:
                             "result": state.result,
                             "ready": ready,
                             "status": self._unit_status(
-                                owns, state.active, ready, timed_out
+                                owns,
+                                state.active,
+                                ready,
+                                timed_out,
+                                instance in self._ready,
                             ),
                             "observedAt": time.time(),
                             "sessionId": self._session_id,
+                            "ownerSessionId": assignment.get("session_id"),
                             "generation": assignment.get(
                                 "generation", self._generations.get(instance)
                             ),
@@ -234,6 +271,7 @@ class AgentDaemon:
                             "status": "failed" if owns else "stopped",
                             "observedAt": time.time(),
                             "sessionId": self._session_id,
+                            "ownerSessionId": assignment.get("session_id"),
                             "generation": assignment.get(
                                 "generation", self._generations.get(instance)
                             ),
@@ -246,6 +284,11 @@ class AgentDaemon:
                     )
                 ready = bool(unit_ready) and all(unit_ready)
                 failed = any(unit_failed)
+                unhealthy = instance in self._ready and not ready
+                if ready:
+                    self._ready.add(instance)
+                else:
+                    self._ready.discard(instance)
                 if ready or failed or not owns:
                     self._started_at.pop(instance, None)
                 self._client.put(
@@ -256,12 +299,15 @@ class AgentDaemon:
                             if ready
                             else "failed"
                             if owns and failed
+                            else "unhealthy"
+                            if owns and unhealthy
                             else "starting"
                             if owns
                             else "stopped",
                             "ready": ready,
                             "observedAt": time.time(),
                             "sessionId": self._session_id,
+                            "ownerSessionId": assignment.get("session_id"),
                             "generation": assignment.get(
                                 "generation", self._generations.get(instance)
                             ),
@@ -308,13 +354,22 @@ class AgentDaemon:
             for path in cast(list[object], application.get("storage", []))
         )
 
-    def _unit_status(self, owns: bool, state: str, ready: bool, timed_out: bool) -> str:
+    def _unit_status(
+        self,
+        owns: bool,
+        state: str,
+        ready: bool,
+        timed_out: bool,
+        was_ready: bool = False,
+    ) -> str:
         """Classify an observed unit without treating missing state as healthy."""
         if ready:
             return "healthy"
         if not owns:
             return "stopped"
-        return "failed" if state == "failed" or timed_out else "starting"
+        if state == "failed" or timed_out:
+            return "failed"
+        return "unhealthy" if was_ready and state == "active" else "starting"
 
     def _publish_observations(self) -> None:
         """Publish current resources and managed-unit state for scheduling."""

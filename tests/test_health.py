@@ -1,5 +1,8 @@
 """Tests for bounded readiness and health semantics."""
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
 from hanix.health import HealthPolicy, ReadinessChecker
 
 
@@ -19,3 +22,28 @@ class TestReadinessChecker:
         assert not checker.healthy()
         assert not checker.check(port=1)
         assert not checker.healthy()
+
+    def test_http_uses_configured_readiness_path(self) -> None:
+        """Probe the application-owned path instead of assuming /health."""
+        paths: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                paths.append(self.path)
+                self.send_response(200 if self.path == "/ready" else 404)
+                self.end_headers()
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            checker = ReadinessChecker(HealthPolicy("http"))
+            assert checker.check(port=server.server_port, path="/ready")
+            assert paths == ["/ready"]
+        finally:
+            server.shutdown()
+            worker.join()
+            server.server_close()

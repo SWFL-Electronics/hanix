@@ -481,8 +481,6 @@ class ControllerDaemon:
             (session for key, session in self._session_records(records) if key == node),
             None,
         )
-        if node_session is not None and node_session != assignment.get("session_id"):
-            return True
         proof = None
         for key, raw in records:
             if key == f"/hanix/v1/nodes/{node}/apps/{instance}":
@@ -495,7 +493,8 @@ class ControllerDaemon:
         return (
             isinstance(proof, dict)
             and proof.get("released") is True
-            and proof.get("sessionId") == assignment.get("session_id")
+            and proof.get("ownerSessionId") == assignment.get("session_id")
+            and proof.get("sessionId") in (assignment.get("session_id"), node_session)
             and proof.get("generation") == assignment.get("generation")
             and isinstance(observed_at, (int, float))
             and now - observed_at <= self._interval * 3

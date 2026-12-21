@@ -37,6 +37,11 @@ in
     storageRequired = mkOption { type = types.bool; default = false; };
     dependencies = mkOption { type = types.listOf types.str; default = [ ]; };
     readiness = mkOption { type = types.enum [ "systemd" "tcp" "http" ]; default = "systemd"; };
+    readinessPath = mkOption {
+      type = types.str;
+      default = "/health";
+      description = "Absolute HTTP path used by the scheduler readiness probe.";
+    };
     startupTimeout = mkOption { type = types.ints.positive; default = 30; };
     shutdownTimeout = mkOption { type = types.ints.positive; default = 30; };
   };
@@ -48,6 +53,7 @@ in
     { assertion = !settings.storageRequired || (settings.capabilities.storage && settings.storage != [ ]); message = "app ${name} requires supported storage"; }
     { assertion = !(settings.placement.groups != [ ] && settings.placement.nodes != [ ]); message = "app ${name} placement cannot mix groups and nodes"; }
     { assertion = !settings.web.serveVip || settings.web.enable; message = "app ${name} VIP publication requires web.enable"; }
+    { assertion = settings.readiness != "http" || (builtins.substring 0 1 settings.readinessPath == "/"); message = "app ${name} HTTP readiness path must be absolute"; }
     { assertion = !settings.enabled || settings.appType != "singleton" || settings.mainUnit != null; message = "app ${name} singleton requires a main unit"; }
   ];
 }

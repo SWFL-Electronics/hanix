@@ -36,3 +36,11 @@ class TestAgentAssignment:
         assert not daemon._assignment_is_current(
             {**assignment, "specDigest": "old-spec"}, application, 0, 100
         )
+
+    def test_status_distinguishes_unhealthy_from_starting_and_failed(self) -> None:
+        """Expose live probe failure separately from startup and unit failure."""
+        daemon = self._daemon()
+        assert daemon._unit_status(True, "activating", False, False) == "starting"
+        assert daemon._unit_status(True, "active", False, False, True) == "unhealthy"
+        assert daemon._unit_status(True, "failed", False, False) == "failed"
+        assert daemon._unit_status(False, "inactive", False, False) == "stopped"
