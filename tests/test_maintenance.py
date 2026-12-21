@@ -103,6 +103,20 @@ class FencerRunner:
         return ""
 
 
+class MissingUnitRunner(FencerRunner):
+    """Simulate a removed systemd unit during an authorized drain."""
+
+    def run(self, arguments: tuple[str, ...]) -> str:
+        """Reject stopping an absent unit while allowing its state inspection."""
+        if (
+            arguments[-1]
+            == "sudo -n /run/current-system/sw/bin/systemctl stop web.service"
+        ):
+            self.calls.append(arguments)
+            raise RuntimeError("Unit web.service not loaded")
+        return super().run(arguments)
+
+
 class TestMaintenanceGuard:
     """Verify safe retention, blocking, and incompatible generation drain."""
 
@@ -307,3 +321,12 @@ class TestRemoteNodeFencer:
         assert all("StrictHostKeyChecking=yes" in call for call in runner.calls)
         assert "systemctl stop web.service" in runner.calls[0][-1]
         assert "systemctl stop hanix-agent.service" in runner.calls[1][-1]
+
+    def test_absent_unit_is_accepted_only_after_inactive_state_check(self) -> None:
+        """Permit removed units only when fresh SSH inspection proves inactive."""
+        runner = MissingUnitRunner()
+        fencer = RemoteNodeFencer(runner)
+
+        assert fencer.stop_legacy("192.0.2.11", "moss", ("web.service",))
+        assert len(runner.calls) == 5
+        assert all("StrictHostKeyChecking=yes" in call for call in runner.calls)

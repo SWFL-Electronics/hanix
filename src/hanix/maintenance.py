@@ -97,12 +97,16 @@ class RemoteNodeFencer:
         """Stop legacy units and agent, then verify every process is inactive."""
         self._validate(target, user, units)
         for unit in units:
-            self._remote(
-                target,
-                user,
-                "sudo -n /run/current-system/sw/bin/systemctl stop "
-                f"{shlex.quote(unit)}",
-            )
+            try:
+                self._remote(
+                    target,
+                    user,
+                    "sudo -n /run/current-system/sw/bin/systemctl stop "
+                    f"{shlex.quote(unit)}",
+                )
+            except Exception:
+                if not self.verify_inactive(target, user, (unit,)):
+                    raise
         self._remote(
             target,
             user,
