@@ -214,7 +214,29 @@ class TestControllerReconciliation:
         assert assignment["node_id"] == "slave-b"
         assert assignment["generation"] == 1
         assert assignment["specDigest"] == "digest"
-        assert assignment["expiresAt"] == 130
+        assert assignment["expiresAt"] == 150
+
+    def test_startup_lease_covers_the_configured_timeout(self) -> None:
+        """Keep a slow application owner leased throughout its startup window."""
+        daemon = self._daemon(self._snapshot())
+        app = {**self._app(), "startupTimeout": 300}
+        daemon._reconcile_application(
+            "web",
+            app,
+            "a" * 40,
+            {"slave-a": {"role": "slave"}, "slave-b": {"role": "slave"}},
+            {"slave-a": "boot-a", "slave-b": "boot-b"},
+            {
+                "slave-a": {"web": {"specDigest": "digest"}},
+                "slave-b": {"web": {"specDigest": "digest"}},
+            },
+            self._snapshot(),
+            100,
+        )
+
+        assignment = json.loads(daemon._client.values["/hanix/v1/assignments/web"])
+        assert assignment["startupTimeout"] == 300
+        assert assignment["expiresAt"] == 420
 
     def test_healthy_assignment_publishes_healthy_application_state(self) -> None:
         """Publish live healthy status after matching owner readiness."""
@@ -461,7 +483,7 @@ class TestControllerReconciliation:
         state = json.loads(daemon._client.values["/hanix/v1/apps/web/status"])
         assert state["state"] == "starting"
         refreshed = json.loads(daemon._client.values["/hanix/v1/assignments/web"])
-        assert refreshed == {**assignment, "expiresAt": 150}
+        assert refreshed == {**assignment, "expiresAt": 170}
 
     def test_node_drain_revokes_owner_and_reassigns_away(self) -> None:
         """Do not renew or reuse a worker while its maintenance lease exists."""

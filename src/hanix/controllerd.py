@@ -346,7 +346,12 @@ class ControllerDaemon:
             else:
                 owner_state = self._assignment_state(instance, current, records, now)
                 if owner_state == "starting":
-                    refreshed = {**current, "expiresAt": now + self._interval * 3}
+                    startup_timeout = cast(int, current.get("startupTimeout", 30))
+                    lease_duration = max(
+                        self._interval * 3,
+                        startup_timeout + self._interval * 2,
+                    )
+                    refreshed = {**current, "expiresAt": now + lease_duration}
                     if not self._replace_assignment(key, current_raw, refreshed):
                         return
                     self._client.put(
@@ -443,6 +448,7 @@ class ControllerDaemon:
                 ),
             )
             return
+        startup_timeout = cast(int, app.get("startupTimeout", 30))
         assignment = {
             "instance": instance,
             "node_id": next_node,
@@ -452,8 +458,9 @@ class ControllerDaemon:
             "desiredRevision": revision,
             "desiredState": "running",
             "issuedAt": now,
-            "expiresAt": now + self._interval * 3,
-            "startupTimeout": app.get("startupTimeout", 30),
+            "expiresAt": now
+            + max(self._interval * 3, startup_timeout + self._interval * 2),
+            "startupTimeout": startup_timeout,
             "unit": app.get("mainUnit"),
             "units": app.get("units", [app.get("mainUnit")]),
         }
