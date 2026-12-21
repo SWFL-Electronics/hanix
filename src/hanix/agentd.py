@@ -60,19 +60,23 @@ class AgentDaemon:
 
     def run(self) -> None:
         """Connect, register, and renew the lease in a bounded loop."""
-        self._client.connect()
-        self._session_id = self._heartbeat.register()
-        self._publish_installed_manifest()
-        while True:
-            try:
+        try:
+            self._client.connect()
+            self._session_id = self._heartbeat.register()
+            self._publish_installed_manifest()
+            while True:
                 self._publish_observations()
                 asyncio.run(self._reconcile_applications())
                 self._sync_caddy_routes()
                 time.sleep(self._interval)
                 self._heartbeat.heartbeat()
-            except Exception:
+        except Exception:
+            try:
                 asyncio.run(self._stop_installed_applications())
-                raise
+                self._clear_caddy_routes()
+            except Exception:
+                pass
+            raise
 
     async def _stop_installed_applications(self) -> None:
         """Stop managed workloads if coordination state cannot be refreshed."""
@@ -141,6 +145,28 @@ class AgentDaemon:
             with urllib.request.urlopen(request, timeout=2):
                 return
         except (OSError, urllib.error.URLError, json.JSONDecodeError):
+            return
+
+    def _clear_caddy_routes(self) -> None:
+        """Remove generated routes locally when etcd coordination is lost."""
+        base = "http://127.0.0.1:2019"
+        with urllib.request.urlopen(f"{base}/config/", timeout=2) as response:
+            config = json.load(response)
+        server = config["apps"]["http"]["servers"]["srv0"]
+        existing = server.get("routes", [])
+        if not isinstance(existing, list):
+            return
+        updated = CaddyRouteRenderer.render([], existing)
+        if updated == existing:
+            return
+        server["routes"] = updated
+        request = urllib.request.Request(
+            f"{base}/load",
+            data=json.dumps(config).encode(),
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=2):
             return
 
     async def _reconcile_applications(self) -> None:

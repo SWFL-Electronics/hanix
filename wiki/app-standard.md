@@ -16,7 +16,9 @@ services.hanix.hanixapp.example.enabled = true;
 All registered applications use this option. Core declares typed common
 settings for instance lifecycle, eligibility, managed units, main unit, port,
 web and VIP behavior, SSO capabilities, resources, dependencies, storage,
-readiness and startup/shutdown timeouts. Each app module declares its own
+readiness and startup/shutdown timeouts. HTTP readiness apps declare their
+absolute `readinessPath` in the same common contract; the agent probes that
+path on the main unit only. Each app module declares its own
 typed settings below the same `hanixapp.<name>` path and uses `mkIf enabled`
 to configure its package, user, service and required state.
 

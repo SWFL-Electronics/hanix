@@ -33,9 +33,13 @@
           packages = with pkgs; [ python312 ruff mypy python312Packages.pytest python312Packages.etcd3 python312Packages.psutil python312Packages.dbus-next ];
         };
       });
-      checks = eachSystem (pkgs: let hanixPackage = packageFor pkgs; in {
-        import = pkgs.runCommand "hanix-import" { nativeBuildInputs = [ pkgs.python312 ]; } ''
-          PYTHONPATH=${./src} ${pkgs.python312}/bin/python -c 'from hanix.cli import CommandLine; print(CommandLine().help())'
+      checks = eachSystem (pkgs:
+        let
+          hanixPackage = packageFor pkgs;
+          python = pkgs.python312.withPackages (ps: [ ps.etcd3 ps.psutil ps.dbus-next ]);
+        in {
+        import = pkgs.runCommand "hanix-import" { nativeBuildInputs = [ python ]; } ''
+          PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python PYTHONPATH=${./src} ${python}/bin/python -c 'from hanix.cli import CommandLine; print(CommandLine().help())'
           touch $out
         '';
         tests = pkgs.runCommand "hanix-tests" {
