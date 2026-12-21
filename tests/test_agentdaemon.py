@@ -18,6 +18,7 @@ class TestAgentAssignment:
         daemon = self._daemon()
         application = {"specDigest": "digest", "storageRequired": False}
         assignment = {
+            "desiredState": "running",
             "node_id": "slave-a",
             "session_id": "boot-b",
             "generation": 4,
@@ -44,3 +45,18 @@ class TestAgentAssignment:
         assert daemon._unit_status(True, "active", False, False, True) == "unhealthy"
         assert daemon._unit_status(True, "failed", False, False) == "failed"
         assert daemon._unit_status(False, "inactive", False, False) == "stopped"
+
+    def test_revoking_durable_owner_never_authorizes_start(self) -> None:
+        """Use prior owner identity for fencing evidence only."""
+        daemon = self._daemon()
+        application = {"specDigest": "digest", "storageRequired": False}
+        owner = {
+            "desiredState": "revoking",
+            "node_id": "slave-a",
+            "session_id": "boot-b",
+            "generation": 4,
+            "specDigest": "digest",
+            "expiresAt": 200,
+        }
+
+        assert not daemon._assignment_is_current(owner, application, 0, 100)

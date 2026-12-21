@@ -184,6 +184,12 @@ class AgentDaemon:
                 active[key.rsplit("/", 1)[1]] = json.loads(raw)
             except (json.JSONDecodeError, IndexError):
                 continue
+        owners: dict[str, object] = {}
+        for key, raw in self._client.get_prefix("/hanix/v1/owners/"):
+            try:
+                owners[key.rsplit("/", 1)[1]] = json.loads(raw)
+            except (json.JSONDecodeError, IndexError):
+                continue
         allowed = {
             unit
             for app in applications.values()
@@ -197,8 +203,15 @@ class AgentDaemon:
             for instance, app in applications.items():
                 assignment = active.get(instance)
                 if not isinstance(assignment, dict):
-                    assignment = {}
+                    owner = owners.get(instance)
+                    assignment = (
+                        {**owner, "desiredState": "revoking"}
+                        if isinstance(owner, dict)
+                        and owner.get("node_id") == self._node_id
+                        else {}
+                    )
                 assignment = cast(dict[str, Any], assignment)
+                proof_digest = assignment.get("specDigest", app["specDigest"])
                 owns = self._assignment_is_current(
                     assignment,
                     app,
@@ -289,7 +302,7 @@ class AgentDaemon:
                             "released": not owns and state.active == "inactive",
                             "fenced": not owns
                             and state.active in {"inactive", "dead", "failed"},
-                            "specDigest": app["specDigest"],
+                            "specDigest": proof_digest,
                         }
                     except Exception as error:
                         unit_ready.append(False)
@@ -310,7 +323,7 @@ class AgentDaemon:
                             ),
                             "released": not owns,
                             "fenced": False,
-                            "specDigest": app["specDigest"],
+                            "specDigest": proof_digest,
                         }
                     self._client.put(
                         f"/hanix/v1/nodes/{self._node_id}/units/{unit}",
@@ -351,7 +364,7 @@ class AgentDaemon:
                             "fenced": not owns
                             and bool(unit_fenced)
                             and all(unit_fenced),
-                            "specDigest": app["specDigest"],
+                            "specDigest": proof_digest,
                         },
                         sort_keys=True,
                     ),
@@ -370,7 +383,8 @@ class AgentDaemon:
         generation = assignment.get("generation")
         expiry = assignment.get("expiresAt")
         return (
-            assignment.get("node_id") == self._node_id
+            assignment.get("desiredState") == "running"
+            and assignment.get("node_id") == self._node_id
             and assignment.get("session_id") == self._session_id
             and assignment.get("specDigest") == application.get("specDigest")
             and isinstance(generation, int)
