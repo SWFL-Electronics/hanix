@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import signal
 import time
 from pathlib import Path
@@ -324,6 +325,13 @@ class ControllerDaemon:
                 ):
                     return
                 current_raw = None
+            elif current.get("node_id") not in cast(
+                list[object], app.get("eligibleNodes", [])
+            ):
+                self._revoke(
+                    instance, current_raw, current, "node is no longer eligible", now
+                )
+                return
             elif (
                 identities.get(cast(str, current.get("node_id")), {}).get("maintenance")
                 is True
@@ -335,24 +343,40 @@ class ControllerDaemon:
                     instance, current_raw, current, "application spec changed", now
                 )
                 return
-            elif self._assignment_healthy(instance, current, records, now):
-                refreshed = {**current, "expiresAt": now + self._interval * 3}
-                self._replace_assignment(key, current_raw, refreshed)
-                self._client.put(
-                    f"/hanix/v1/apps/{instance}/status",
-                    json.dumps(
-                        {
-                            "state": "healthy",
-                            "nodeId": current.get("node_id"),
-                            "generation": current.get("generation"),
-                            "specDigest": current.get("specDigest"),
-                            "observedAt": now,
-                        },
-                        sort_keys=True,
-                    ),
-                )
-                return
             else:
+                owner_state = self._assignment_state(instance, current, records, now)
+                if owner_state == "starting":
+                    self._client.put(
+                        f"/hanix/v1/apps/{instance}/status",
+                        json.dumps(
+                            {
+                                "state": "starting",
+                                "nodeId": current.get("node_id"),
+                                "generation": current.get("generation"),
+                                "specDigest": current.get("specDigest"),
+                                "observedAt": now,
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+                    return
+                if owner_state == "healthy":
+                    refreshed = {**current, "expiresAt": now + self._interval * 3}
+                    self._replace_assignment(key, current_raw, refreshed)
+                    self._client.put(
+                        f"/hanix/v1/apps/{instance}/status",
+                        json.dumps(
+                            {
+                                "state": "healthy",
+                                "nodeId": current.get("node_id"),
+                                "generation": current.get("generation"),
+                                "specDigest": current.get("specDigest"),
+                                "observedAt": now,
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+                    return
                 self._record_failure(instance, current, records, now)
                 self._revoke(instance, current_raw, current, "unhealthy", now)
                 return
@@ -360,8 +384,26 @@ class ControllerDaemon:
             int(current.get("generation", 0)) + 1 if isinstance(current, dict) else 1
         )
         eligible = cast(list[str], app.get("eligibleNodes", []))
-        candidates = self._rank_eligible_nodes(identities, sessions, records)
+        requirements = app.get("resources", {})
+        if not isinstance(requirements, dict):
+            requirements = {}
+        candidates = self._rank_eligible_nodes(
+            identities, sessions, records, requirements
+        )
         digest = app.get("specDigest")
+        installed_eligible = [
+            node
+            for node in eligible
+            if isinstance(digest, str)
+            and installed.get(node, {}).get(instance, {}).get("specDigest") == digest
+        ]
+        live_installed = [
+            node
+            for node in installed_eligible
+            if node in sessions
+            and identities.get(node, {}).get("role") == "slave"
+            and identities.get(node, {}).get("maintenance") is not True
+        ]
         eligible_installed = [
             node
             for node in candidates
@@ -387,7 +429,9 @@ class ControllerDaemon:
                         "reason": (
                             "all eligible nodes failed; retry cooldown active"
                             if exhausted
-                            else "no eligible installed node"
+                            else "insufficient resources on eligible nodes"
+                            if live_installed
+                            else "no live eligible installed node"
                         ),
                         "specDigest": digest,
                         "observedAt": now,
@@ -439,57 +483,55 @@ class ControllerDaemon:
             self._leader.lease,
         )
 
-    def _assignment_healthy(
+    def _assignment_state(
         self,
         instance: str,
         assignment: dict[str, object],
         records: tuple[tuple[str, bytes], ...],
         now: float,
-    ) -> bool:
-        """Require fresh matching per-app ownership and readiness observations."""
+    ) -> str:
+        """Classify one owner's fresh unit and readiness observation."""
         node = assignment.get("node_id")
         generation = assignment.get("generation")
-        for key, raw in records:
-            if key == f"/hanix/v1/nodes/{node}/apps/{instance}":
-                try:
-                    observation = json.loads(raw)
-                except json.JSONDecodeError:
-                    return False
-                if not isinstance(observation, dict):
-                    return False
-                observed_at = observation.get("observedAt")
-                if observed_at is None:
-                    issued_at = assignment.get("issuedAt")
-                    timeout = assignment.get("startupTimeout", 30)
-                    expires = assignment.get("expiresAt")
-                    return (
-                        isinstance(expires, (int, float))
-                        and expires > now
-                        and isinstance(issued_at, (int, float))
-                        and isinstance(timeout, (int, float))
-                        and now - issued_at <= timeout + self._interval * 2
-                    )
-                expires = assignment.get("expiresAt")
-                return (
-                    observation.get("status") in ("healthy", "starting")
-                    and observation.get("sessionId") == assignment.get("session_id")
-                    and observation.get("generation") == generation
-                    and observation.get("specDigest") == assignment.get("specDigest")
-                    and isinstance(expires, (int, float))
-                    and expires > now
-                    and isinstance(observed_at, (int, float))
-                    and now - observed_at <= self._interval * 3
-                )
         issued_at = assignment.get("issuedAt")
         timeout = assignment.get("startupTimeout", 30)
         expires = assignment.get("expiresAt")
-        return (
+        in_startup = (
             isinstance(expires, (int, float))
             and expires > now
             and isinstance(issued_at, (int, float))
             and isinstance(timeout, (int, float))
             and now - issued_at <= timeout + self._interval * 2
         )
+        for key, raw in records:
+            if key == f"/hanix/v1/nodes/{node}/apps/{instance}":
+                try:
+                    observation = json.loads(raw)
+                except json.JSONDecodeError:
+                    return "unhealthy"
+                if not isinstance(observation, dict):
+                    return "unhealthy"
+                observed_at = observation.get("observedAt")
+                fresh = (
+                    isinstance(observed_at, (int, float))
+                    and now - observed_at <= self._interval * 3
+                    and isinstance(expires, (int, float))
+                    and expires > now
+                    and observation.get("sessionId") == assignment.get("session_id")
+                    and observation.get("generation") == generation
+                    and observation.get("specDigest") == assignment.get("specDigest")
+                )
+                if not fresh:
+                    return "unhealthy"
+                if (
+                    observation.get("status") == "healthy"
+                    and observation.get("ready") is True
+                ):
+                    return "healthy"
+                if observation.get("status") == "starting" and in_startup:
+                    return "starting"
+                return "unhealthy"
+        return "starting" if in_startup else "unhealthy"
 
     def _record_failure(
         self,
@@ -695,8 +737,28 @@ class ControllerDaemon:
         identities: dict[str, dict[str, object]],
         sessions: dict[str, str],
         records: tuple[tuple[str, bytes], ...],
+        requirements: dict[str, object],
     ) -> list[str]:
-        """Rank live slaves by reported capacity and reject unknown capacity."""
+        """Rank live slaves that satisfy declared CPU, memory, and disk needs."""
+        cpu_required = requirements.get("cpuShares", 100)
+        memory_required = requirements.get("memoryBytes", 0)
+        disk_required = requirements.get("diskBytes", 0)
+        if memory_required is None:
+            memory_required = 0
+        if disk_required is None:
+            disk_required = 0
+        if (
+            not isinstance(cpu_required, int)
+            or isinstance(cpu_required, bool)
+            or cpu_required < 1
+            or not isinstance(memory_required, int)
+            or isinstance(memory_required, bool)
+            or memory_required < 0
+            or not isinstance(disk_required, int)
+            or isinstance(disk_required, bool)
+            or disk_required < 0
+        ):
+            return []
         resources: dict[str, dict[str, object]] = {}
         for key, raw in records:
             if "/resources" not in key:
@@ -706,24 +768,45 @@ class ControllerDaemon:
                 resources[node_id] = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-        ranked: list[tuple[int, int, str]] = []
+        ranked: list[tuple[int, int, int, str]] = []
         for node_id, identity in identities.items():
             resource = resources.get(node_id, {})
             memory = resource.get("memoryBytes")
             disk = resource.get("diskBytes")
+            cpu_count = resource.get("cpuCount")
+            cpu_percent = resource.get("cpuPercent")
             if (
                 identity.get("role") != "slave"
                 or identity.get("maintenance") is True
                 or node_id not in sessions
                 or not isinstance(memory, int)
                 or not isinstance(disk, int)
+                or not isinstance(cpu_count, int)
+                or cpu_count < 1
+                or not isinstance(cpu_percent, (int, float))
+                or not math.isfinite(cpu_percent)
+                or not 0 <= cpu_percent <= 100
             ):
                 continue
-            ranked.append((memory, disk, node_id))
+            cpu_available = int(cpu_count * 1024 * max(0, 100 - cpu_percent) / 100)
+            if (
+                memory < memory_required
+                or disk < disk_required
+                or cpu_available < cpu_required
+            ):
+                continue
+            ranked.append(
+                (
+                    memory - memory_required,
+                    cpu_available - cpu_required,
+                    disk - disk_required,
+                    node_id,
+                )
+            )
         return [
             node_id
-            for _, _, node_id in sorted(
-                ranked, key=lambda item: (-item[0], -item[1], item[2])
+            for _, _, _, node_id in sorted(
+                ranked, key=lambda item: (-item[0], -item[1], -item[2], item[3])
             )
         ]
 

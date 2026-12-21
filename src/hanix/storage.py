@@ -167,6 +167,79 @@ class SharedMountVerifier:
 
 
 @dataclass(frozen=True)
+class MountIdentity:
+    """Describe the expected identity of one configured filesystem mount."""
+
+    mount_path: str
+    source: str
+    filesystem: str
+
+
+class StorageMountVerifier:
+    """Require each persistent application path to resolve to its configured mount."""
+
+    def parse_mountinfo(self, content: str) -> tuple[MountIdentity, ...]:
+        """Read mount targets, sources, and filesystem types from Linux mountinfo."""
+        mounts = []
+        for line in content.splitlines():
+            try:
+                left, right = line.split(" - ", 1)
+                mount_path = left.split()[4]
+                filesystem, source, *_ = right.split()
+            except (IndexError, ValueError):
+                continue
+            for escaped, character in (
+                ("\\040", " "),
+                ("\\011", "\t"),
+                ("\\134", "\\"),
+            ):
+                mount_path = mount_path.replace(escaped, character)
+                source = source.replace(escaped, character)
+            mounts.append(MountIdentity(mount_path, source, filesystem))
+        return tuple(mounts)
+
+    def verify(
+        self,
+        paths: tuple[str, ...],
+        expected: tuple[MountIdentity, ...],
+        observed: tuple[MountIdentity, ...],
+    ) -> bool:
+        """Reject missing, shadowed, misidentified, or nonpersistent storage."""
+        if not paths:
+            return False
+        for path in paths:
+            target = PurePosixPath(path)
+            if not target.is_absolute() or ".." in target.parts:
+                return False
+            wanted = self._covering_mount(target, expected)
+            actual = self._covering_mount(target, observed)
+            if (
+                wanted is None
+                or actual is None
+                or wanted.filesystem not in {"zfs", "nfs", "nfs4"}
+                or actual != wanted
+            ):
+                return False
+        return True
+
+    def _covering_mount(
+        self, path: PurePosixPath, mounts: tuple[MountIdentity, ...]
+    ) -> MountIdentity | None:
+        """Return the most specific mount containing an application path."""
+        matches = [
+            mount
+            for mount in mounts
+            if path == PurePosixPath(mount.mount_path)
+            or PurePosixPath(mount.mount_path) in path.parents
+        ]
+        if not matches:
+            return None
+        return max(
+            matches, key=lambda mount: len(PurePosixPath(mount.mount_path).parts)
+        )
+
+
+@dataclass(frozen=True)
 class VolumeDeclaration:
     """Describe one volume without deriving paths from runtime data."""
 

@@ -37,6 +37,7 @@ in
     resources = {
       cpuShares = mkOption { type = types.ints.positive; default = 100; };
       memoryBytes = mkOption { type = types.nullOr types.ints.positive; default = null; };
+      diskBytes = mkOption { type = types.nullOr types.ints.positive; default = null; };
     };
     storage = mkOption { type = types.listOf types.str; default = [ ]; };
     storageRequired = mkOption { type = types.bool; default = false; };

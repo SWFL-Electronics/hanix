@@ -2,6 +2,14 @@
 
 let
   mounts = config.services.hanix.sharedMounts;
+  filesystemEntries = lib.filterAttrs
+    (_: settings: builtins.isString settings.device && builtins.isString settings.fsType)
+    config.fileSystems;
+  storageMounts = lib.mapAttrsToList (mountPath: settings: {
+    inherit mountPath;
+    source = settings.device;
+    filesystem = settings.fsType;
+  }) filesystemEntries;
   mountConfig = name: settings: {
     fileSystems.${settings.mountPath} = {
       device = settings.source;
@@ -42,4 +50,5 @@ in
     (name: settings: lib.nameValuePair "hanix-mount-${name}"
       (mountConfig name settings).systemd.services."hanix-mount-${name}")
     mounts;
+  config.environment.etc."hanix/storage-mounts.json".text = builtins.toJSON storageMounts;
 }

@@ -92,17 +92,32 @@ class TestFleetHydrator:
             '"prefix_length":24,"interface":"eth0","gateway":"192.0.2.1",'
             '"dns":["192.0.2.1"],"vip":"192.0.2.20","disk":"disk-a",'
             '"host_id":"deadbeef","admin_key":"ssh-ed25519 AAAA",'
-            '"node_age_recipient":"age1node","recovery_age_recipient":"age1recovery"}'
+            '"node_age_recipient":"age1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
+            '"recovery_age_recipient":"age1bbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
         )
         destination = self._prepare_groups(tmp_path / "fleet")
         declaration = FleetHydrator().hydrate(destination, facts)
         content = declaration.read_text()
         assert 'networking.hostName = "master-01"' in content
         assert 'services.hanix.fleet.address = "192.0.2.10"' in content
+        assert (
+            'networking.defaultGateway = { address = "192.0.2.1"; interface = "eth0"; }'
+            in content
+        )
+        assert 'networking.nameservers = ["192.0.2.1"]' in content
+        assert 'services.hanix.fleet.vip = "192.0.2.20"' in content
+        assert "networking.useDHCP = false" in content
         assert "../../groups/workload/configuration.nix" in content
         assert "admin_key" not in content
         assert "ssh-ed25519 AAAA" in content
-        assert "192.0.2.20" not in content
+        assert (
+            "age1aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            in (destination / ".sops.yaml").read_text()
+        )
+        assert (
+            "age1bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            in (destination / ".sops.yaml").read_text()
+        )
         assert not (declaration.parent / "node-facts.json").exists()
 
     def test_requires_bootstrap_facts(self, tmp_path: Path) -> None:
@@ -121,9 +136,11 @@ class TestFleetHydrator:
         facts.write_text(
             '{"hostname":"slave-01","role":"slave","groups":[],"address":"192.0.2.11",'
             '"prefix_length":24,"interface":"eth0","gateway":"192.0.2.1",'
-            '"dns":["192.0.2.1"],"vip":"192.0.2.20","disk":"disk-b",'
-            '"admin_key":"ssh-ed25519 AAAA","node_age_recipient":"age1node",'
-            '"recovery_age_recipient":"age1recovery"}'
+            '"dns":["192.0.2.1"],"vip":"192.0.2.20",'
+            '"vip_peers":["192.0.2.12"],"disk":"disk-b",'
+            '"admin_key":"ssh-ed25519 AAAA",'
+            '"node_age_recipient":"age1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
+            '"recovery_age_recipient":"age1bbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
         )
         destination = tmp_path / "fleet"
         self._prepare_groups(destination)

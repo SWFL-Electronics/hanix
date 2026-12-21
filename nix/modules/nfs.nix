@@ -47,6 +47,7 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        ExecStartPre = "${pkgs.util-linux}/bin/findmnt --noheadings --types zfs --target ${settings.exportPath}";
         ExecStart = "${pkgs.coreutils}/bin/test -d ${settings.exportPath}";
       };
     };

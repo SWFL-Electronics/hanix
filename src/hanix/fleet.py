@@ -1,6 +1,7 @@
 """Pure source-tree discovery for fleet node descriptors."""
 
 import hashlib
+import ipaddress
 import json
 import re
 import shutil
@@ -96,8 +97,12 @@ class FleetHydrator:
             raise FleetDiscoveryError("groups must be a list of names")
         if len(groups) != len(set(groups)):
             raise FleetDiscoveryError("groups must not contain duplicates")
-        address = self._required(facts, "address")
+        address = self._ip(facts, "address")
         interface = self._required(facts, "interface")
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", interface):
+            raise FleetDiscoveryError("interface is not a valid Linux device name")
+        gateway = self._ip(facts, "gateway")
+        vip = self._ip(facts, "vip")
         for field in ("gateway", "vip", "disk", "admin_key"):
             self._required(facts, field)
         host_id = (
@@ -108,8 +113,18 @@ class FleetHydrator:
         )
         if not re.fullmatch(r"[0-9a-fA-F]{8}", host_id):
             raise FleetDiscoveryError("host_id must be eight hexadecimal characters")
-        if not isinstance(facts.get("dns"), list) or not facts["dns"]:
+        dns = facts.get("dns")
+        if not isinstance(dns, list) or not dns:
             raise FleetDiscoveryError("dns must be a non-empty list")
+        dns_servers = [self._ip_value(item, "dns") for item in dns]
+        vip_peers = facts.get("vip_peers", [])
+        if not isinstance(vip_peers, list):
+            raise FleetDiscoveryError("vip_peers must be a list of IP addresses")
+        peers = [self._ip_value(item, "vip_peers") for item in vip_peers]
+        if role == "slave" and not peers:
+            raise FleetDiscoveryError("slave hydration requires at least one vip_peer")
+        node_recipient = self._recipient(facts, "node_age_recipient")
+        recovery_recipient = self._recipient(facts, "recovery_age_recipient")
         declaration = destination / "nodes" / hostname / "configuration.nix"
         role_group = "masters" if role == "master" else "slaves"
         for group in ("common", role_group, *groups):
@@ -133,27 +148,35 @@ class FleetHydrator:
         if custom_imports:
             imports += f"\n{custom_imports}"
         admin_key = self._required(facts, "admin_key")
-        if "\n" in admin_key or not admin_key.startswith("ssh-"):
+        if "\n" in admin_key or not admin_key.startswith(
+            ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")
+        ):
             raise FleetDiscoveryError("admin_key must be one SSH public key")
         text = (
             "{ ... }:\n\n{\n"
             f"  imports = [\n{imports}\n  ];\n\n"
-            f'  networking.hostName = "{hostname}";\n'
-            f'  services.hanix.fleet.address = "{address}";\n'
-            f'  networking.hostId = "{host_id}";\n'
+            f"  networking.hostName = {json.dumps(hostname)};\n"
+            f"  services.hanix.fleet.address = {json.dumps(address)};\n"
+            f"  services.hanix.fleet.interface = {json.dumps(interface)};\n"
+            f"  services.hanix.fleet.vip = {json.dumps(vip)};\n"
+            f"  services.hanix.fleet.vipPeers = {json.dumps(peers)};\n"
+            f"  networking.hostId = {json.dumps(host_id)};\n"
             '  fileSystems."/" = { device = "zroot/root"; fsType = "zfs"; };\n'
-            f'  boot.loader.grub.devices = [ "{facts["disk"]}" ];\n'
+            f"  boot.loader.grub.devices = [ {json.dumps(facts['disk'])} ];\n"
+            f"  networking.defaultGateway = {{ address = {json.dumps(gateway)}; "
+            f"interface = {json.dumps(interface)}; }};\n"
+            f"  networking.nameservers = {json.dumps(dns_servers)};\n"
+            '  networking.useDHCP = false;\n'
             '  users.users.moss = { isNormalUser = true; extraGroups = [ "wheel" ]; '
-            f'openssh.authorizedKeys.keys = [ "{admin_key}" ]; }};\n'
+            f"openssh.authorizedKeys.keys = [ {json.dumps(admin_key)} ]; }};\n"
             '  security.sudo.wheelNeedsPassword = false;\n'
-            f'  networking.interfaces.{json.dumps(interface)}.ipv4.addresses = [\n'
-            f'    {{ address = "{address}"; prefixLength = {self._prefix(facts)}; }}\n'
+            f"  networking.interfaces.{json.dumps(interface)}.ipv4.addresses = [\n"
+            f"    {{ address = {json.dumps(address)}; "
+            f"prefixLength = {self._prefix(facts)}; }}\n"
             "  ];\n"
             "}\n"
         )
         declaration.write_text(text, encoding="utf-8")
-        node_recipient = self._required(facts, "node_age_recipient")
-        recovery_recipient = self._required(facts, "recovery_age_recipient")
         self._update_sops_policy(destination, node_recipient, recovery_recipient)
         return declaration
 
@@ -199,4 +222,27 @@ class FleetHydrator:
         value = facts.get("prefix_length")
         if not isinstance(value, int) or not 1 <= value <= 32:
             raise FleetDiscoveryError("prefix_length must be between 1 and 32")
+        return value
+
+    def _ip(self, facts: dict[str, Any], name: str) -> str:
+        """Return one validated IP address fact."""
+        return self._ip_value(self._required(facts, name), name)
+
+    def _ip_value(self, value: object, name: str) -> str:
+        """Reject non-string or malformed network address values."""
+        if not isinstance(value, str):
+            raise FleetDiscoveryError(f"{name} must contain IP addresses")
+        try:
+            ipaddress.ip_address(value)
+        except ValueError as error:
+            raise FleetDiscoveryError(
+                f"{name} contains an invalid IP address"
+            ) from error
+        return value
+
+    def _recipient(self, facts: dict[str, Any], name: str) -> str:
+        """Return a valid public age recipient for generated SOPS policy."""
+        value = self._required(facts, name)
+        if not re.fullmatch(r"age1[a-z0-9]{20,}", value):
+            raise FleetDiscoveryError(f"{name} must be an age public recipient")
         return value

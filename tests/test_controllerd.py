@@ -94,14 +94,20 @@ class TestControllerReconciliation:
         values = [
             ("/hanix/v1/nodes/slave-a/identity", b'{"role":"slave"}'),
             ("/hanix/v1/nodes/slave-a/session/boot-a", b"1"),
-            ("/hanix/v1/nodes/slave-a/resources", b'{"memoryBytes":10,"diskBytes":10}'),
+            (
+                "/hanix/v1/nodes/slave-a/resources",
+                b'{"memoryBytes":10,"diskBytes":10,"cpuCount":2,"cpuPercent":0}',
+            ),
             (
                 "/hanix/v1/installed/slave-a",
                 b'{"applications":[{"instanceId":"web","specDigest":"digest"}]}',
             ),
             ("/hanix/v1/nodes/slave-b/identity", b'{"role":"slave"}'),
             ("/hanix/v1/nodes/slave-b/session/boot-b", b"1"),
-            ("/hanix/v1/nodes/slave-b/resources", b'{"memoryBytes":20,"diskBytes":20}'),
+            (
+                "/hanix/v1/nodes/slave-b/resources",
+                b'{"memoryBytes":20,"diskBytes":20,"cpuCount":4,"cpuPercent":0}',
+            ),
             (
                 "/hanix/v1/installed/slave-b",
                 b'{"applications":[{"instanceId":"web","specDigest":"digest"}]}',
@@ -127,6 +133,7 @@ class TestControllerReconciliation:
             "specDigest": "digest",
             "eligibleNodes": ["slave-a", "slave-b"],
             "mainUnit": "web.service",
+            "resources": {"cpuShares": 100, "memoryBytes": None, "diskBytes": None},
         }
 
     def test_routes_require_fresh_ready_owner_and_follow_declared_policy(self) -> None:
@@ -255,6 +262,45 @@ class TestControllerReconciliation:
         assert assignment["node_id"] == "slave-b"
         assert assignment["desiredRevision"] == "a" * 40
 
+    def test_resource_requirements_filter_and_rank_workers(self) -> None:
+        """Select the most available node that meets all declared needs."""
+        daemon = self._daemon(self._snapshot())
+        identities = {"slave-a": {"role": "slave"}, "slave-b": {"role": "slave"}}
+        sessions = {"slave-a": "boot-a", "slave-b": "boot-b"}
+
+        assert daemon._rank_eligible_nodes(
+            identities, sessions, self._snapshot(), {"cpuShares": 100}
+        ) == ["slave-b", "slave-a"]
+        assert daemon._rank_eligible_nodes(
+            identities,
+            sessions,
+            self._snapshot(),
+            {"cpuShares": 100, "memoryBytes": 15, "diskBytes": 15},
+        ) == ["slave-b"]
+
+    def test_insufficient_resources_publish_a_meaningful_blocked_state(self) -> None:
+        """Do not assign an app when every live worker lacks CPU capacity."""
+        daemon = self._daemon(self._snapshot())
+        app = {**self._app(), "resources": {"cpuShares": 5000}}
+        daemon._reconcile_application(
+            "web",
+            app,
+            "a" * 40,
+            {"slave-a": {"role": "slave"}, "slave-b": {"role": "slave"}},
+            {"slave-a": "boot-a", "slave-b": "boot-b"},
+            {
+                "slave-a": {"web": {"specDigest": "digest"}},
+                "slave-b": {"web": {"specDigest": "digest"}},
+            },
+            self._snapshot(),
+            100,
+        )
+
+        status = json.loads(daemon._client.values["/hanix/v1/apps/web/status"])
+        assert status["state"] == "blocked"
+        assert status["reason"] == "insufficient resources on eligible nodes"
+        assert "/hanix/v1/assignments/web" not in daemon._client.values
+
     def test_failed_owner_is_revoked_before_generation_bound_takeover(self) -> None:
         """Persist the failed node, await release proof, then move generation."""
         snapshot = self._snapshot(failed=True)
@@ -324,16 +370,99 @@ class TestControllerReconciliation:
         assert recovered["node_id"] == "slave-a"
         assert recovered["generation"] == 7
 
-    def test_missing_observation_gets_bounded_startup_grace(self) -> None:
-        """Do not revoke a fresh assignment before its worker can report it."""
+    def test_missing_observation_stays_starting_during_bounded_grace(self) -> None:
+        """Do not treat an unobserved unit as healthy during startup grace."""
         daemon = self._daemon(())
         assignment = {
             "issuedAt": 100,
             "startupTimeout": 30,
             "expiresAt": 130,
         }
-        assert daemon._assignment_healthy("web", assignment, (), 110)
-        assert not daemon._assignment_healthy("web", assignment, (), 140)
+        assert daemon._assignment_state("web", assignment, (), 110) == "starting"
+        assert daemon._assignment_state("web", assignment, (), 140) == "unhealthy"
+
+    def test_only_fresh_ready_units_are_healthy(self) -> None:
+        """Require readiness and matching current owner evidence for health."""
+        daemon = self._daemon(())
+        assignment = {
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 2,
+            "specDigest": "digest",
+            "issuedAt": 90,
+            "startupTimeout": 30,
+            "expiresAt": 130,
+        }
+
+        def observed(status: str, ready: bool) -> tuple[tuple[str, bytes], ...]:
+            return (
+                (
+                    "/hanix/v1/nodes/slave-a/apps/web",
+                    json.dumps(
+                        {
+                            "status": status,
+                            "ready": ready,
+                            "sessionId": "boot-a",
+                            "generation": 2,
+                            "specDigest": "digest",
+                            "observedAt": 100,
+                        }
+                    ).encode(),
+                ),
+            )
+
+        assert (
+            daemon._assignment_state(
+                "web", assignment, observed("starting", False), 100
+            )
+            == "starting"
+        )
+        assert (
+            daemon._assignment_state("web", assignment, observed("healthy", False), 100)
+            == "unhealthy"
+        )
+        assert (
+            daemon._assignment_state("web", assignment, observed("healthy", True), 100)
+            == "healthy"
+        )
+
+    def test_starting_assignment_never_publishes_healthy(self) -> None:
+        """Keep app state starting until its unit and readiness are verified."""
+        snapshot = tuple(
+            (
+                key,
+                json.dumps(
+                    {**json.loads(value), "status": "starting", "ready": False}
+                ).encode(),
+            )
+            if key == "/hanix/v1/nodes/slave-a/apps/web"
+            else (key, value)
+            for key, value in self._snapshot()
+        )
+        daemon = self._daemon(snapshot)
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 1,
+            "specDigest": "digest",
+            "desiredState": "running",
+            "issuedAt": 90,
+            "expiresAt": 130,
+            "startupTimeout": 30,
+        }
+        daemon._client.values["/hanix/v1/assignments/web"] = json.dumps(
+            assignment
+        ).encode()
+        daemon._reconcile_application(
+            "web", self._app(), "a" * 40, {}, {}, {}, snapshot, 100
+        )
+
+        state = json.loads(daemon._client.values["/hanix/v1/apps/web/status"])
+        assert state["state"] == "starting"
+        assert (
+            json.loads(daemon._client.values["/hanix/v1/assignments/web"]) == assignment
+        )
 
     def test_node_drain_revokes_owner_and_reassigns_away(self) -> None:
         """Do not renew or reuse a worker while its maintenance lease exists."""
@@ -612,6 +741,57 @@ class TestControllerReconciliation:
         replacement = json.loads(daemon._client.values[key])
         assert replacement["specDigest"] == "new-digest"
         assert replacement["node_id"] == "slave-b"
+
+    def test_ineligible_owner_is_released_before_relocation(self) -> None:
+        """Fence an owner excluded by the current group placement before moving."""
+        snapshot = self._snapshot()
+        daemon = self._daemon(snapshot)
+        key = "/hanix/v1/assignments/web"
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 4,
+            "specDigest": "digest",
+            "desiredState": "running",
+            "expiresAt": 130,
+        }
+        daemon._client.values[key] = json.dumps(assignment).encode()
+        app = {**self._app(), "eligibleNodes": ["slave-b"]}
+        arguments = (
+            "web",
+            app,
+            "a" * 40,
+            {"slave-a": {"role": "slave"}, "slave-b": {"role": "slave"}},
+            {"slave-a": "boot-a", "slave-b": "boot-b"},
+            {
+                "slave-a": {"web": {"specDigest": "digest"}},
+                "slave-b": {"web": {"specDigest": "digest"}},
+            },
+            snapshot,
+            100,
+        )
+
+        daemon._reconcile_application(*arguments)
+        assert json.loads(daemon._client.values[key])["desiredState"] == "revoking"
+        assert json.loads(daemon._client.values[key])["node_id"] == "slave-a"
+
+        proof = {
+            "released": True,
+            "sessionId": "boot-a",
+            "ownerSessionId": "boot-a",
+            "generation": 4,
+            "observedAt": 100,
+        }
+        released = tuple(
+            (record_key, value)
+            for record_key, value in snapshot
+            if record_key != "/hanix/v1/nodes/slave-a/apps/web"
+        ) + (("/hanix/v1/nodes/slave-a/apps/web", json.dumps(proof).encode()),)
+        daemon._reconcile_application(*arguments[:-2], released, 101)
+        replacement = json.loads(daemon._client.values[key])
+        assert replacement["node_id"] == "slave-b"
+        assert replacement["generation"] == 5
 
     def test_dependencies_require_fresh_healthy_provider(self) -> None:
         """Reject missing and stale provider status before assigning a consumer."""

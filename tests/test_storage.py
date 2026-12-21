@@ -4,12 +4,14 @@ import pytest
 
 from hanix.storage import (
     LocalVolumeVerifier,
+    MountIdentity,
     MountObservation,
     ProviderStatus,
     SharedMountObservation,
     SharedMountVerifier,
     StorageBoundary,
     StorageError,
+    StorageMountVerifier,
     StorageValidator,
     VolumeDeclaration,
     ZfsDatasetDeclaration,
@@ -98,3 +100,32 @@ class TestStorageValidator:
             "hanix:web",
             SharedMountObservation("/srv/web", "server:/", "nfs4", True, "hanix:web"),
         )
+
+    def test_runtime_storage_requires_matching_persistent_mount_identity(self) -> None:
+        """Accept only the configured ZFS or NFS mount for every app path."""
+        verifier = StorageMountVerifier()
+        expected = (MountIdentity("/srv/hanix", "192.0.2.1:/", "nfs4"),)
+        correct = expected
+        wrong_source = (MountIdentity("/srv/hanix", "192.0.2.2:/", "nfs4"),)
+        local_fallback = (MountIdentity("/", "/dev/vda1", "ext4"),)
+
+        assert verifier.verify(("/srv/hanix/apps/web",), expected, correct)
+        assert not verifier.verify(("/srv/hanix/apps/web",), expected, wrong_source)
+        assert not verifier.verify(("/srv/hanix/apps/web",), expected, local_fallback)
+
+    def test_local_application_data_must_resolve_to_zfs(self) -> None:
+        """Reject persistent app paths backed by ordinary local filesystems."""
+        verifier = StorageMountVerifier()
+        ext4 = (MountIdentity("/var/lib/web", "/dev/vda1", "ext4"),)
+        zfs = (MountIdentity("/var/lib/web", "zroot/apps/web", "zfs"),)
+
+        assert not verifier.verify(("/var/lib/web/data",), ext4, ext4)
+        assert verifier.verify(("/var/lib/web/data",), zfs, zfs)
+
+    def test_mountinfo_parser_preserves_filesystem_identity(self) -> None:
+        """Decode escaped mount paths and the kernel-reported source/type."""
+        mounts = StorageMountVerifier().parse_mountinfo(
+            "35 25 0:32 / /srv/hanix\\040data rw - nfs4 192.0.2.1:/ rw,vers=4.2\n"
+        )
+
+        assert mounts == (MountIdentity("/srv/hanix data", "192.0.2.1:/", "nfs4"),)

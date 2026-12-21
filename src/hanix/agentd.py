@@ -23,6 +23,7 @@ from hanix.health import HealthPolicy, ReadinessChecker
 from hanix.ingress import CaddyRouteRenderer
 from hanix.manifest import InstalledManifestReader
 from hanix.resource import ResourceObserver
+from hanix.storage import MountIdentity, StorageMountVerifier
 from hanix.systemd import DbusSystemdBackend, SystemdAdapter
 
 
@@ -398,12 +399,32 @@ class AgentDaemon:
         """Require declared shared paths before starting storage-backed apps."""
         if not application.get("storageRequired"):
             return True
-        return os.path.ismount("/srv/hanix") and all(
-            isinstance(path, str)
-            and os.path.realpath(path).startswith("/srv/hanix/")
-            and os.path.exists(path)
-            for path in cast(list[object], application.get("storage", []))
-        )
+        paths = application.get("storage")
+        if not isinstance(paths, list) or any(
+            not isinstance(path, str) for path in paths
+        ):
+            return False
+        try:
+            records = json.loads(
+                Path("/etc/hanix/storage-mounts.json").read_text(encoding="utf-8")
+            )
+            if not isinstance(records, list):
+                return False
+            expected = tuple(
+                MountIdentity(
+                    mount_path=record["mountPath"],
+                    source=record["source"],
+                    filesystem=record["filesystem"],
+                )
+                for record in records
+                if isinstance(record, dict)
+            )
+            observed = StorageMountVerifier().parse_mountinfo(
+                Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+            )
+        except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
+            return False
+        return StorageMountVerifier().verify(tuple(paths), expected, observed)
 
     def _unit_status(
         self,
