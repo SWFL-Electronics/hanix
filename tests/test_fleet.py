@@ -104,7 +104,7 @@ class TestFleetHydrator:
             'networking.defaultGateway = { address = "192.0.2.1"; interface = "eth0"; }'
             in content
         )
-        assert 'networking.nameservers = ["192.0.2.1"]' in content
+        assert 'networking.nameservers = [ "192.0.2.1" ]' in content
         assert 'services.hanix.fleet.vip = "192.0.2.20"' in content
         assert "networking.useDHCP = false" in content
         assert "../../groups/workload/configuration.nix" in content
@@ -119,6 +119,32 @@ class TestFleetHydrator:
             in (destination / ".sops.yaml").read_text()
         )
         assert not (declaration.parent / "node-facts.json").exists()
+
+    def test_writes_multiple_dns_servers_and_vip_peers_as_nix_lists(
+        self, tmp_path: Path
+    ) -> None:
+        """Preserve every DNS server and VIP peer in generated node Nix."""
+        facts = tmp_path / "facts.json"
+        facts.write_text(
+            '{"hostname":"slave-01","role":"slave","groups":["workload"],'
+            '"address":"192.0.2.11","prefix_length":24,"interface":"eth0",'
+            '"gateway":"192.0.2.1","dns":["192.0.2.1","192.0.2.2"],'
+            '"vip":"192.0.2.20","vip_peers":["192.0.2.12","192.0.2.13"],'
+            '"disk":"disk-b","admin_key":"ssh-ed25519 AAAA",'
+            '"node_age_recipient":"age1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
+            '"recovery_age_recipient":"age1bbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
+        )
+        destination = self._prepare_groups(tmp_path / "fleet")
+        declaration = FleetHydrator().hydrate(destination, facts)
+        content = declaration.read_text()
+        assert 'networking.nameservers = [ "192.0.2.1" "192.0.2.2" ]' in content
+        assert (
+            'services.hanix.fleet.vipPeers = [ "192.0.2.12" "192.0.2.13" ]' in content
+        )
+        assert "../../groups/common/configuration.nix" in content
+        assert "../../groups/slaves/configuration.nix" in content
+        assert "../../groups/workload/configuration.nix" in content
+        assert 'fileSystems."/" = { device = "zroot/root"; fsType = "zfs"; }' in content
 
     def test_requires_bootstrap_facts(self, tmp_path: Path) -> None:
         """Reject incomplete enrollment input before writing a node."""

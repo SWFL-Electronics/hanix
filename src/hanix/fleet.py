@@ -159,13 +159,13 @@ class FleetHydrator:
             f"  services.hanix.fleet.address = {json.dumps(address)};\n"
             f"  services.hanix.fleet.interface = {json.dumps(interface)};\n"
             f"  services.hanix.fleet.vip = {json.dumps(vip)};\n"
-            f"  services.hanix.fleet.vipPeers = {json.dumps(peers)};\n"
+            f"  services.hanix.fleet.vipPeers = {self._nix_list(peers)};\n"
             f"  networking.hostId = {json.dumps(host_id)};\n"
             '  fileSystems."/" = { device = "zroot/root"; fsType = "zfs"; };\n'
             f"  boot.loader.grub.devices = [ {json.dumps(facts['disk'])} ];\n"
             f"  networking.defaultGateway = {{ address = {json.dumps(gateway)}; "
             f"interface = {json.dumps(interface)}; }};\n"
-            f"  networking.nameservers = {json.dumps(dns_servers)};\n"
+            f"  networking.nameservers = {self._nix_list(dns_servers)};\n"
             '  networking.useDHCP = false;\n'
             '  users.users.moss = { isNormalUser = true; extraGroups = [ "wheel" ]; '
             f"openssh.authorizedKeys.keys = [ {json.dumps(admin_key)} ]; }};\n"
@@ -179,6 +179,10 @@ class FleetHydrator:
         declaration.write_text(text, encoding="utf-8")
         self._update_sops_policy(destination, node_recipient, recovery_recipient)
         return declaration
+
+    def _nix_list(self, values: list[str]) -> str:
+        """Render string values as a native Nix list."""
+        return "[ " + " ".join(json.dumps(value) for value in values) + " ]"
 
     def _update_sops_policy(self, destination: Path, node: str, recovery: str) -> None:
         """Maintain a deduplicated node-plus-recovery recipient policy."""
