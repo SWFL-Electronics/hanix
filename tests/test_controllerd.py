@@ -455,14 +455,13 @@ class TestControllerReconciliation:
             assignment
         ).encode()
         daemon._reconcile_application(
-            "web", self._app(), "a" * 40, {}, {}, {}, snapshot, 100
+            "web", self._app(), "a" * 40, {}, {}, {}, snapshot, 120
         )
 
         state = json.loads(daemon._client.values["/hanix/v1/apps/web/status"])
         assert state["state"] == "starting"
-        assert (
-            json.loads(daemon._client.values["/hanix/v1/assignments/web"]) == assignment
-        )
+        refreshed = json.loads(daemon._client.values["/hanix/v1/assignments/web"])
+        assert refreshed == {**assignment, "expiresAt": 150}
 
     def test_node_drain_revokes_owner_and_reassigns_away(self) -> None:
         """Do not renew or reuse a worker while its maintenance lease exists."""

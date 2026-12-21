@@ -346,6 +346,9 @@ class ControllerDaemon:
             else:
                 owner_state = self._assignment_state(instance, current, records, now)
                 if owner_state == "starting":
+                    refreshed = {**current, "expiresAt": now + self._interval * 3}
+                    if not self._replace_assignment(key, current_raw, refreshed):
+                        return
                     self._client.put(
                         f"/hanix/v1/apps/{instance}/status",
                         json.dumps(
