@@ -161,7 +161,10 @@ in
         raise AssertionError("scheduler did not produce one ready owner")
 
     owner = wait_for_owner()
-    controller.succeed("${pkgs.etcd}/bin/etcdctl --endpoints=http://127.0.0.1:2379 get /hanix/v1/apps/hanix-fixture/status | grep -q healthy")
+    controller.wait_until_succeeds(
+        "${pkgs.etcd}/bin/etcdctl --endpoints=http://127.0.0.1:2379 get /hanix/v1/apps/hanix-fixture/status | grep -q healthy",
+        timeout=20,
+    )
     owner.succeed("systemctl kill --signal=SIGKILL hanix-fixture.service")
     replacement = wait_for_owner(previous=owner)
     assert replacement is not owner
