@@ -62,6 +62,14 @@ class MemoryClient:
         self.values.pop(key, None)
         return True
 
+    def delete_owner_if_leader(self, key: str, expected: bytes, session: str) -> bool:
+        """Delete only the exact durable owner under the current leader fence."""
+        del session
+        if self.values.get(key) != expected:
+            return False
+        self.values.pop(key, None)
+        return True
+
 
 class FakeLeader:
     """Supply the current leadership fence to assignment writes."""
@@ -683,3 +691,43 @@ class TestControllerReconciliation:
             130,
         )
         assert "/hanix/v1/assignments/web" in daemon._client.values
+
+    def test_removed_owner_requires_exact_fresh_release_before_cleanup(self) -> None:
+        """Retain removed-app fencing until its owner session is released."""
+        daemon = self._daemon(())
+        owner = {
+            "instance": "removed-app",
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 8,
+            "unit": "removed-app.service",
+        }
+        owner_key = "/hanix/v1/owners/removed-app"
+        proof_key = "/hanix/v1/nodes/slave-a/apps/removed-app"
+        daemon._client.values[owner_key] = json.dumps(owner).encode()
+        daemon._client.values[proof_key] = json.dumps(
+            {
+                "released": True,
+                "sessionId": "boot-a",
+                "ownerSessionId": "boot-a",
+                "generation": 8,
+                "observedAt": 100,
+            }
+        ).encode()
+
+        daemon._cleanup_removed_owners({}, 100)
+
+        assert owner_key not in daemon._client.values
+
+        daemon._client.values[owner_key] = json.dumps(owner).encode()
+        daemon._client.values[proof_key] = json.dumps(
+            {
+                "released": True,
+                "sessionId": "new-boot",
+                "ownerSessionId": "boot-a",
+                "generation": 7,
+                "observedAt": 100,
+            }
+        ).encode()
+        daemon._cleanup_removed_owners({}, 100)
+        assert owner_key in daemon._client.values

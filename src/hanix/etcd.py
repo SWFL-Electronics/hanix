@@ -199,6 +199,22 @@ class EtcdClient:
         )
         return bool(success)
 
+    def delete_owner_if_leader(
+        self, key: str, expected: bytes, leadership_session: str
+    ) -> bool:
+        """Delete one released durable owner under a value and leader fence."""
+        client = self._require_client()
+        success, _ = client.transaction(
+            compare=[
+                client.transactions.value(key) == expected,
+                client.transactions.value("/hanix/v1/leadership/controller")
+                == leadership_session,
+            ],
+            success=[client.transactions.delete(key)],
+            failure=[],
+        )
+        return bool(success)
+
     def watch(self, prefix: str, revision: int = 0) -> Iterator[EtcdEvent]:
         """Yield prefix events from a requested revision for reconnect callers."""
         client = self._require_client()

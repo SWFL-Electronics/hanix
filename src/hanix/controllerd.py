@@ -137,6 +137,53 @@ class ControllerDaemon:
                     and assignment.get("desiredState") != "revoking"
                 ):
                     self._revoke(instance, value, assignment, "disabled", now)
+        self._cleanup_removed_owners(applications, now)
+
+    def _cleanup_removed_owners(
+        self, applications: dict[str, dict[str, object]], now: float
+    ) -> None:
+        """Remove obsolete owner records only after exact release proof."""
+        for key, raw in self._client.get_prefix("/hanix/v1/owners/"):
+            instance = key.rsplit("/", 1)[-1]
+            if (
+                instance in applications
+                or self._client.get(f"/hanix/v1/assignments/{instance}") is not None
+            ):
+                continue
+            try:
+                owner = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(owner, dict):
+                continue
+            node = owner.get("node_id")
+            session = owner.get("session_id")
+            generation = owner.get("generation")
+            if (
+                not isinstance(node, str)
+                or not isinstance(session, str)
+                or not isinstance(generation, int)
+            ):
+                continue
+            proof_raw = self._client.get(f"/hanix/v1/nodes/{node}/apps/{instance}")
+            if proof_raw is None:
+                continue
+            try:
+                proof = json.loads(proof_raw)
+            except json.JSONDecodeError:
+                continue
+            observed_at = proof.get("observedAt") if isinstance(proof, dict) else None
+            if not (
+                isinstance(proof, dict)
+                and proof.get("released") is True
+                and proof.get("ownerSessionId") == session
+                and proof.get("generation") == generation
+                and proof.get("sessionId") == session
+                and isinstance(observed_at, (int, float))
+                and now - observed_at <= self._interval * 3
+            ):
+                continue
+            self._client.delete_owner_if_leader(key, raw, self._leader.session_id)
 
     def _publish_routes(
         self,

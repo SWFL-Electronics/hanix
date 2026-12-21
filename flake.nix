@@ -125,6 +125,18 @@
           contender = LeaderElector(client, "controller-b", "session-b")
           assert leader.acquire()
           assert not contender.acquire()
+          owner_key = "/hanix/v1/owners/removed-app"
+          owner_value = '{"instance":"removed-app","generation":8}'
+          client.put(owner_key, owner_value)
+          assert client.delete_owner_if_leader(
+              owner_key, owner_value.encode(), leader.session_id
+          )
+          assert client.get(owner_key) is None
+          client.put(owner_key, owner_value)
+          assert not client.delete_owner_if_leader(
+              owner_key, owner_value.encode(), "former-leader"
+          )
+          assert client.get(owner_key) == owner_value.encode()
           leader.renew()
           assert client.compare_and_swap("/hanix/v1/leadership/controller", 1, "session-b")
           try:
