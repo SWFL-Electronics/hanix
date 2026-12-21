@@ -212,13 +212,15 @@ class NodeDrainCoordinator:
         else:
             assert installed_raw is not None
             units = self._installed_units(installed_raw)
-        assignments = self._assignments(node_id) if legacy else ()
+        assignments = self._assignments(node_id)
         units.update(
             cast(str, assignment["unit"])
             for assignment in assignments
             if isinstance(assignment.get("unit"), str)
         )
-        if legacy and self._fencer is None and (units or assignments):
+        if self._fencer is None and assignments:
+            raise MaintenanceError("assigned node drain verifier is unavailable")
+        if legacy and self._fencer is None and units:
             raise MaintenanceError("legacy node drain verifier is unavailable")
         if not units and not assignments:
             return DrainRequest(node_id, (), None, target, user)
@@ -353,8 +355,9 @@ class NodeDrainCoordinator:
         return units
 
     def _assignments(self, node_id: str) -> tuple[dict[str, object], ...]:
-        """Read old-schema owners that require an explicit remote fence."""
+        """Read live assignments and durable owners that require a safe fence."""
         assignments: list[dict[str, object]] = []
+        instances: set[str] = set()
         for _, raw in self._client.get_prefix("/hanix/v1/assignments/"):
             try:
                 value = json.loads(raw)
@@ -372,6 +375,29 @@ class NodeDrainCoordinator:
                 )
             ):
                 raise MaintenanceError("legacy owner lacks generation-bound identity")
+            assignments.append(cast(dict[str, object], value))
+            instances.add(cast(str, value["instance"]))
+        for _, raw in self._client.get_prefix("/hanix/v1/owners/"):
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError as error:
+                raise MaintenanceError("durable owner record is invalid") from error
+            if (
+                not isinstance(value, dict)
+                or value.get("node_id") != node_id
+                or value.get("instance") in instances
+            ):
+                continue
+            if not all(
+                isinstance(value.get(field), expected)
+                for field, expected in (
+                    ("instance", str),
+                    ("unit", str),
+                    ("session_id", str),
+                    ("generation", int),
+                )
+            ):
+                raise MaintenanceError("durable owner lacks generation-bound identity")
             assignments.append(cast(dict[str, object], value))
         return tuple(assignments)
 
@@ -426,6 +452,7 @@ class NodeDrainCoordinator:
                         "status": "stopped",
                         "released": True,
                         "sessionId": session,
+                        "ownerSessionId": session,
                         "generation": generation,
                         "observedAt": observed_at,
                     },
@@ -465,6 +492,7 @@ class NodeDrainCoordinator:
                 isinstance(proof, dict)
                 and proof.get("released") is True
                 and proof.get("sessionId") == session
+                and proof.get("ownerSessionId") == session
                 and proof.get("generation") == generation
                 and isinstance(observed_at, (int, float))
                 and time.time() - observed_at <= self._observation_age

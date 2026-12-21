@@ -235,7 +235,63 @@ class TestNodeDrainCoordinator:
         assert fencer.stopped == [("web.service",)]
         proof = json.loads(client.values["/hanix/v1/nodes/slave-a/apps/web"])
         assert proof["released"] is True
+        assert proof["ownerSessionId"] == "boot-a"
         assert proof["generation"] == 7
+        coordinator.finish(request)
+
+    def test_revoking_assignment_uses_fencing_during_generation_upgrade(self) -> None:
+        """Fence old agent reports even when the installed manifest is current."""
+        client = DrainClient()
+        active_system = "/nix/store/" + "a" * 32 + "-old-system"
+        client.values["/hanix/v1/installed/slave-a"] = json.dumps(
+            {
+                "systemRevision": "a" * 32 + "-old-system",
+                "applications": [{"units": ["web.service"]}],
+            }
+        ).encode()
+        client.values["/hanix/v1/assignments/web"] = json.dumps(
+            {
+                "instance": "web",
+                "node_id": "slave-a",
+                "unit": "web.service",
+                "session_id": "boot-a",
+                "generation": 7,
+                "desiredState": "revoking",
+            }
+        ).encode()
+        client.remove_assignment_after_release = True
+        fencer = FakeFencer()
+        coordinator = NodeDrainCoordinator(client, fencer, timeout=0.1)
+        request = coordinator.begin(
+            "slave-a", "192.0.2.11", "moss", active_system=active_system
+        )
+        coordinator.wait(request)
+        proof = json.loads(client.values["/hanix/v1/nodes/slave-a/apps/web"])
+        assert proof["ownerSessionId"] == "boot-a"
+        assert fencer.stopped == [("web.service",)]
+        coordinator.finish(request)
+
+    def test_stale_durable_owner_is_fenced_when_assignment_is_gone(self) -> None:
+        """Recover a revoked owner after an agent restart erased its assignment."""
+        client = DrainClient()
+        client.values["/hanix/v1/owners/web"] = json.dumps(
+            {
+                "instance": "web",
+                "node_id": "slave-a",
+                "unit": "web.service",
+                "session_id": "boot-a",
+                "generation": 7,
+                "desiredState": "revoking",
+            }
+        ).encode()
+        fencer = FakeFencer()
+        coordinator = NodeDrainCoordinator(client, fencer, timeout=0.1)
+        request = coordinator.begin("slave-a", "192.0.2.11", "moss")
+        coordinator.wait(request)
+        proof = json.loads(client.values["/hanix/v1/nodes/slave-a/apps/web"])
+        assert proof["ownerSessionId"] == "boot-a"
+        assert proof["generation"] == 7
+        assert fencer.stopped == [("web.service",)]
         coordinator.finish(request)
 
 
