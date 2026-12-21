@@ -34,10 +34,12 @@ class ControllerDaemon:
         signal.signal(signal.SIGTERM, self._request_stop)
         signal.signal(signal.SIGINT, self._request_stop)
         try:
-            if not self._leader.acquire():
+            if not self._leader.acquire(ttl=60):
                 raise RuntimeError("controller leadership is already held")
             self._publish_desired_manifest()
+            self._leader.renew()
             while not self._stop.wait(self._interval):
+                self._leader.renew()
                 self._reconcile_applications()
                 self._leader.renew()
         finally:

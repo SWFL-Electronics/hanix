@@ -57,7 +57,7 @@ class LeaderElector:
             raise RuntimeError("controller does not hold leadership")
         return self._lease
 
-    def acquire(self, ttl: int = 15) -> bool:
+    def acquire(self, ttl: int = 60) -> bool:
         """Atomically claim the controller key under a fresh lease."""
         self._lease = self._client.grant_lease(ttl)
         claimed = self._client.put_if_absent(
