@@ -28,6 +28,11 @@ in
     sso = {
       enable = mkOption { type = types.bool; default = false; };
       provider = mkOption { type = types.nullOr types.str; default = null; };
+      authUrl = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Private HTTP forward-auth endpoint used by generated Caddy routes.";
+      };
     };
     resources = {
       cpuShares = mkOption { type = types.ints.positive; default = 100; };
@@ -49,6 +54,7 @@ in
   config.assertions = [
     { assertion = !settings.web.enable || settings.port != null; message = "app ${name} web mode requires a valid port"; }
     { assertion = !settings.sso.enable || settings.sso.provider != null; message = "app ${name} SSO requires an explicit provider"; }
+    { assertion = !settings.sso.enable || settings.sso.authUrl != null; message = "app ${name} SSO requires an explicit forward-auth URL"; }
     { assertion = !settings.sso.enable || settings.capabilities.sso; message = "app ${name} does not support SSO"; }
     { assertion = !settings.storageRequired || (settings.capabilities.storage && settings.storage != [ ]); message = "app ${name} requires supported storage"; }
     { assertion = !(settings.placement.groups != [ ] && settings.placement.nodes != [ ]); message = "app ${name} placement cannot mix groups and nodes"; }

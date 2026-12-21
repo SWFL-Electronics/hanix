@@ -56,3 +56,48 @@ def test_caddy_renderer_replaces_only_verified_registry_routes() -> None:
     assert rendered[0]["handle"][0]["upstreams"] == [{"dial": "192.0.2.20:8080"}]
     assert rendered[1] == unrelated
     assert CaddyRouteRenderer.render([], rendered) == [unrelated]
+
+
+def test_caddy_renderer_enforces_declared_forward_auth_before_proxy() -> None:
+    """Apply an app's declared SSO endpoint before its upstream handler."""
+    rendered = CaddyRouteRenderer.render(
+        [
+            {
+                "instanceId": "private-app",
+                "domain": "private.example.test",
+                "address": "192.0.2.20",
+                "port": 8080,
+                "sso": {
+                    "enable": True,
+                    "provider": "authentik",
+                    "authUrl": "http://authentik.internal/outpost.goauthentik.io/auth/caddy",
+                },
+            }
+        ],
+        [],
+    )
+
+    assert [handler["handler"] for handler in rendered[0]["handle"]] == [
+        "forward_auth",
+        "reverse_proxy",
+    ]
+    assert rendered[0]["handle"][0]["upstream"] == {"dial": "authentik.internal"}
+    assert rendered[0]["handle"][0]["uri"] == "/outpost.goauthentik.io/auth/caddy"
+
+
+def test_caddy_renderer_drops_enabled_sso_without_safe_auth_url() -> None:
+    """Fail closed when declared SSO cannot be rendered safely."""
+    rendered = CaddyRouteRenderer.render(
+        [
+            {
+                "instanceId": "private-app",
+                "domain": "private.example.test",
+                "address": "192.0.2.20",
+                "port": 8080,
+                "sso": {"enable": True, "provider": "authentik"},
+            }
+        ],
+        [],
+    )
+
+    assert rendered == []

@@ -4,6 +4,7 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from hanix.endpoint import PublishedEndpoint
 
@@ -73,6 +74,7 @@ class CaddyRouteRenderer:
             domain = route.get("domain")
             address = route.get("address")
             port = route.get("port")
+            sso = route.get("sso", {})
             if (
                 not isinstance(instance, str)
                 or re.fullmatch(r"[a-z][a-z0-9-]*", instance) is None
@@ -87,16 +89,45 @@ class CaddyRouteRenderer:
                 target = f"{ipaddress.ip_address(address).compressed}:{port}"
             except ValueError:
                 continue
+            handle: list[dict[str, Any]] = []
+            if isinstance(sso, dict) and sso.get("enable") is True:
+                auth_url = sso.get("authUrl")
+                parsed = urlsplit(auth_url) if isinstance(auth_url, str) else None
+                if (
+                    parsed is None
+                    or parsed.scheme != "http"
+                    or not parsed.netloc
+                    or parsed.username is not None
+                    or parsed.password is not None
+                    or parsed.fragment
+                    or not parsed.path.startswith("/")
+                ):
+                    continue
+                handle.append(
+                    {
+                        "handler": "forward_auth",
+                        "upstream": {"dial": parsed.netloc},
+                        "uri": parsed.path
+                        + (f"?{parsed.query}" if parsed.query else ""),
+                        "copy_headers": [
+                            "Remote-User",
+                            "Remote-Groups",
+                            "Remote-Email",
+                            "Remote-Name",
+                        ],
+                    }
+                )
+            handle.append(
+                {
+                    "handler": "reverse_proxy",
+                    "upstreams": [{"dial": target}],
+                }
+            )
             generated.append(
                 {
                     "@id": f"hanix-registry-{instance}",
                     "match": [{"host": [domain]}],
-                    "handle": [
-                        {
-                            "handler": "reverse_proxy",
-                            "upstreams": [{"dial": target}],
-                        }
-                    ],
+                    "handle": handle,
                     "terminal": True,
                 }
             )
