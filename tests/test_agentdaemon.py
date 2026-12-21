@@ -1,5 +1,10 @@
 """Verify generic agent assignment expiry and process-session fencing."""
 
+import json
+from pathlib import Path
+
+import pytest
+
 from hanix.agentd import AgentDaemon
 
 
@@ -60,3 +65,31 @@ class TestAgentAssignment:
         }
 
         assert not daemon._assignment_is_current(owner, application, 0, 100)
+
+    def test_declared_storage_is_verified_even_without_required_flag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Gate every declared persistent path against its actual mount identity."""
+        daemon = self._daemon()
+        records = [
+            {
+                "mountPath": "/srv/hanix",
+                "source": "192.0.2.1:/",
+                "filesystem": "nfs4",
+            }
+        ]
+        mountinfo = "35 25 0:32 / /srv/hanix rw - nfs4 192.0.2.1:/ rw,vers=4.2\n"
+
+        def read_text(path: Path, *args, **kwargs) -> str:
+            if str(path) == "/etc/hanix/storage-mounts.json":
+                return json.dumps(records)
+            if str(path) == "/proc/self/mountinfo":
+                return mountinfo
+            raise AssertionError("unexpected storage verification path")
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+        app = {"storage": ["/srv/hanix/apps/portal"], "storageRequired": False}
+        assert daemon._storage_available(app)
+
+        records[0]["source"] = "192.0.2.2:/"
+        assert not daemon._storage_available(app)

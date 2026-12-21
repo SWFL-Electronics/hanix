@@ -397,7 +397,7 @@ class AgentDaemon:
 
     def _storage_available(self, application: dict[str, object]) -> bool:
         """Require declared shared paths before starting storage-backed apps."""
-        if not application.get("storageRequired"):
+        if not application.get("storageRequired") and not application.get("storage"):
             return True
         paths = application.get("storage")
         if not isinstance(paths, list) or any(
