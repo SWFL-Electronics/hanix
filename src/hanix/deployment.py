@@ -374,7 +374,7 @@ class RemoteActivationRequest:
 
 
 class RemoteActivationManager:
-    """Copy and activate one exact system over verified, noninteractive SSH."""
+    """Copy and persist one exact system over verified, noninteractive SSH."""
 
     _target = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
     _user = re.compile(r"^[a-z_][a-z0-9_-]*$")
@@ -406,6 +406,7 @@ class RemoteActivationManager:
         )
         switch = f"{request.staged_system}/bin/switch-to-configuration"
         try:
+            self._set_profile(request, request.staged_system)
             self._remote(
                 request,
                 f"sudo -n {shlex.quote(switch)} switch",
@@ -414,6 +415,7 @@ class RemoteActivationManager:
             if active != request.staged_system:
                 raise PrebuildError("target did not activate the requested generation")
         except PrebuildError:
+            self._set_profile(request, request.previous_system)
             rollback = request.previous_system + "/bin/switch-to-configuration"
             self._remote(
                 request,
@@ -428,6 +430,7 @@ class RemoteActivationManager:
         current = self._remote(request, "readlink -f /run/current-system").strip()
         if current != request.staged_system:
             raise PrebuildError("target no longer runs the recorded generation")
+        self._set_profile(request, request.previous_system)
         rollback = request.previous_system + "/bin/switch-to-configuration"
         self._remote(request, f"sudo -n {shlex.quote(rollback)} switch")
         active = self._remote(request, "readlink -f /run/current-system").strip()
@@ -451,6 +454,14 @@ class RemoteActivationManager:
                 command,
             )
         )
+
+    def _set_profile(self, request: RemoteActivationRequest, system: str) -> None:
+        """Persist a verified system as the NixOS boot and recovery generation."""
+        command = (
+            "sudo -n /run/current-system/sw/bin/nix-env --profile "
+            f"/nix/var/nix/profiles/system --set {shlex.quote(system)}"
+        )
+        self._remote(request, command)
 
     def _validate(self, request: RemoteActivationRequest) -> None:
         """Reject untrusted targets, paths, users, and missing approval."""

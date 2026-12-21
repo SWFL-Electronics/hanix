@@ -207,6 +207,9 @@ class TestRemoteActivationManager:
         )
         assert "moss@192.0.2.11" in runner.calls[1][4]
         assert runner.calls[0][1:3] == ("-o", "BatchMode=yes")
+        assert "--set " + target in runner.calls[2][-1]
+        assert "switch-to-configuration switch" in runner.calls[3][-1]
+        assert runner.calls[4][-1] == "readlink -f /run/current-system"
 
     def test_rejects_changed_generation_before_activation(self) -> None:
         """Prevent a stale plan from replacing a different active system."""
@@ -238,3 +241,4 @@ class TestRemoteActivationManager:
             RemoteActivationManager(runner).rollback(request) == request.previous_system
         )
         assert runner.calls[-1][0] == "ssh"
+        assert "--set " + request.previous_system in runner.calls[-3][-1]
