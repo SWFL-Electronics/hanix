@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from etcd3.exceptions import ConnectionFailedError
 
 from hanix.agentd import AgentDaemon
 
@@ -93,3 +94,48 @@ class TestAgentAssignment:
 
         records[0]["source"] = "192.0.2.2:/"
         assert not daemon._storage_available(app)
+
+    def test_transient_etcd_failure_renews_session_before_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep workloads running when etcd recovers inside the session TTL."""
+        daemon = self._daemon()
+        daemon._client = type("Client", (), {"connect": lambda _self: None})()
+
+        class Heartbeat:
+            """Record the test agent's lease operations."""
+
+            renewals = 0
+
+            def register(self, ttl: int) -> str:
+                assert ttl == AgentDaemon._SESSION_TTL
+                return "boot-b"
+
+            def heartbeat(self) -> None:
+                self.renewals += 1
+
+        heartbeat = Heartbeat()
+        daemon._heartbeat = heartbeat
+        daemon._interval = 1
+        daemon._publish_installed_manifest = lambda: None
+        daemon._sync_caddy_routes = lambda: None
+        daemon._stop_installed_applications = lambda: pytest.fail(
+            "transient etcd errors must not stop workloads"
+        )
+        attempts = 0
+
+        def publish() -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ConnectionFailedError("leader changed")
+            raise KeyboardInterrupt
+
+        daemon._publish_observations = publish
+        monkeypatch.setattr("hanix.agentd.time.sleep", lambda _seconds: None)
+
+        with pytest.raises(KeyboardInterrupt):
+            daemon.run()
+
+        assert attempts == 2
+        assert heartbeat.renewals == 1

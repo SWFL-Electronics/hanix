@@ -16,9 +16,10 @@ from typing import Any, Literal, cast
 import psutil  # type: ignore[import-untyped]
 from dbus_next.aio import MessageBus  # type: ignore[attr-defined]
 from dbus_next.constants import BusType
+from etcd3.exceptions import ConnectionFailedError  # type: ignore[import-untyped]
 
 from hanix.agent import NodeHeartbeat, NodeRegistration
-from hanix.etcd import EtcdClient, EtcdEndpoint
+from hanix.etcd import EtcdClient, EtcdEndpoint, EtcdError
 from hanix.health import HealthPolicy, ReadinessChecker
 from hanix.ingress import CaddyRouteRenderer
 from hanix.manifest import InstalledManifestReader
@@ -29,6 +30,9 @@ from hanix.systemd import DbusSystemdBackend, SystemdAdapter
 
 class AgentDaemon:
     """Register one node and renew its lease until systemd stops the process."""
+
+    _SESSION_TTL = 30
+    _COORDINATION_GRACE = 25
 
     def __init__(self, arguments: argparse.Namespace) -> None:
         """Build the etcd client and immutable node registration."""
@@ -58,19 +62,37 @@ class AgentDaemon:
         self._started_at: dict[str, float] = {}
         self._requested: set[tuple[str, int, str]] = set()
         self._ready: set[str] = set()
+        self._last_heartbeat = 0.0
 
     def run(self) -> None:
         """Connect, register, and renew the lease in a bounded loop."""
         try:
             self._client.connect()
-            self._session_id = self._heartbeat.register()
+            self._session_id = self._heartbeat.register(self._SESSION_TTL)
+            self._last_heartbeat = time.monotonic()
             self._publish_installed_manifest()
             while True:
-                self._publish_observations()
-                asyncio.run(self._reconcile_applications())
-                self._sync_caddy_routes()
-                time.sleep(self._interval)
-                self._heartbeat.heartbeat()
+                try:
+                    self._publish_observations()
+                    asyncio.run(self._reconcile_applications())
+                    self._sync_caddy_routes()
+                    time.sleep(self._interval)
+                    self._heartbeat.heartbeat()
+                    self._last_heartbeat = time.monotonic()
+                except (ConnectionFailedError, EtcdError):
+                    while True:
+                        if (
+                            time.monotonic() - self._last_heartbeat
+                            >= self._COORDINATION_GRACE
+                        ):
+                            raise
+                        time.sleep(min(1, self._interval))
+                        try:
+                            self._heartbeat.heartbeat()
+                        except (ConnectionFailedError, EtcdError):
+                            continue
+                        self._last_heartbeat = time.monotonic()
+                        break
         except Exception:
             try:
                 asyncio.run(self._stop_installed_applications())
