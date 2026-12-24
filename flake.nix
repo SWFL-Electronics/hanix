@@ -7,12 +7,12 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       eachSystem = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
-      packageFor = pkgs: pkgs.python3Packages.buildPythonApplication {
+      packageFor = pkgs: pkgs.python312Packages.buildPythonApplication {
         pname = "hanix";
         version = "0.1.0";
         pyproject = true;
         src = ./.;
-        build-system = [ pkgs.python3Packages.setuptools ];
+        build-system = [ pkgs.python312Packages.setuptools ];
         propagatedBuildInputs = [ pkgs.python312Packages.etcd3 pkgs.python312Packages.psutil pkgs.python312Packages.dbus-next ];
       };
     in {
