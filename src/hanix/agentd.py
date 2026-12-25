@@ -281,6 +281,10 @@ class AgentDaemon:
                             and (
                                 not is_main
                                 or ReadinessChecker(policy).check(
+                                    host=cast(
+                                        str,
+                                        app.get("readinessHost", "127.0.0.1"),
+                                    ),
                                     port=cast(int | None, port),
                                     path=cast(str, app.get("readinessPath", "/health")),
                                 )

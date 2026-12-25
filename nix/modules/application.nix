@@ -48,6 +48,11 @@ in
       default = "/health";
       description = "Absolute HTTP path used by the scheduler readiness probe.";
     };
+    readinessHost = mkOption {
+      type = types.str;
+      default = "127.0.0.1";
+      description = "Host used by TCP and HTTP readiness probes.";
+    };
     startupTimeout = mkOption { type = types.ints.positive; default = 30; };
     shutdownTimeout = mkOption { type = types.ints.positive; default = 30; };
   };

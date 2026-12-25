@@ -23,6 +23,19 @@ class TestReadinessChecker:
         assert not checker.check(port=1)
         assert not checker.healthy()
 
+    def test_tcp_uses_configured_host(self) -> None:
+        """Probe the configured service address instead of localhost."""
+        server = HTTPServer(("127.0.0.2", 0), BaseHTTPRequestHandler)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            checker = ReadinessChecker(HealthPolicy("tcp"))
+            assert checker.check(host="127.0.0.2", port=server.server_port)
+        finally:
+            server.shutdown()
+            worker.join()
+            server.server_close()
+
     def test_http_uses_configured_readiness_path(self) -> None:
         """Probe the application-owned path instead of assuming /health."""
         paths: list[str] = []
