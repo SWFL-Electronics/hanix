@@ -117,6 +117,27 @@ class MissingUnitRunner(FencerRunner):
         return super().run(arguments)
 
 
+class LinkedUnitRunner(FencerRunner):
+    """Report a stopped dependency with an optional active requiring unit."""
+
+    def __init__(self, related_state: str) -> None:
+        """Store the state returned for the related target."""
+        super().__init__()
+        self.related_state = related_state
+
+    def run(self, arguments: tuple[str, ...]) -> str:
+        """Return dependency relationships and their live target state."""
+        self.calls.append(arguments)
+        if "postgresql.target" in arguments[-1]:
+            return f"ActiveState={self.related_state}\n"
+        if arguments[-1].startswith("systemctl show"):
+            return (
+                "ActiveState=inactive\nWantedBy=\nRequiredBy=postgresql.target\n"
+                "Triggers=\nTriggeredBy=\n"
+            )
+        return ""
+
+
 class TestMaintenanceGuard:
     """Verify safe retention, blocking, and incompatible generation drain."""
 
@@ -330,3 +351,21 @@ class TestRemoteNodeFencer:
         assert fencer.stop_legacy("192.0.2.11", "moss", ("web.service",))
         assert len(runner.calls) == 5
         assert all("StrictHostKeyChecking=yes" in call for call in runner.calls)
+
+    def test_inactive_required_unit_is_safe_to_drain(self) -> None:
+        """Allow stopped dependencies when their requiring target is inactive."""
+        runner = LinkedUnitRunner("inactive")
+        fencer = RemoteNodeFencer(runner)
+
+        assert fencer.verify_inactive(
+            "192.0.2.11", "moss", ("postgresql.service",)
+        )
+        assert any("postgresql.target" in call[-1] for call in runner.calls)
+
+    def test_active_required_unit_blocks_drain(self) -> None:
+        """Keep fencing closed while a related activation unit is active."""
+        fencer = RemoteNodeFencer(LinkedUnitRunner("active"))
+
+        assert not fencer.verify_inactive(
+            "192.0.2.11", "moss", ("postgresql.service",)
+        )

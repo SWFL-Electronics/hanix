@@ -72,8 +72,10 @@ class RemoteNodeFencer:
         self._runner = runner
 
     def verify_inactive(self, target: str, user: str, units: tuple[str, ...]) -> bool:
-        """Require units to be inactive and without activation relationships."""
+        """Require units and their activation dependents to be inactive."""
         self._validate(target, user, units)
+        managed = set(units)
+        linked_units: set[str] = set()
         for unit in units:
             output = self._remote(
                 target,
@@ -86,10 +88,22 @@ class RemoteNodeFencer:
             )
             if fields.get("ActiveState") not in {"inactive", "dead", "failed"}:
                 return False
-            if any(
-                fields.get(name, "")
-                for name in ("WantedBy", "RequiredBy", "Triggers", "TriggeredBy")
-            ):
+            for name in ("WantedBy", "RequiredBy", "Triggers", "TriggeredBy"):
+                linked_units.update(
+                    related
+                    for related in fields.get(name, "").split()
+                    if related not in managed
+                )
+        for unit in sorted(linked_units):
+            output = self._remote(
+                target,
+                user,
+                f"systemctl show --no-pager {shlex.quote(unit)} -p ActiveState",
+            )
+            fields = dict(
+                line.split("=", 1) for line in output.splitlines() if "=" in line
+            )
+            if fields.get("ActiveState") not in {"inactive", "dead", "failed"}:
                 return False
         return True
 
