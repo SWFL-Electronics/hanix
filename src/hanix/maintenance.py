@@ -130,6 +130,15 @@ class RemoteNodeFencer:
             target, user
         )
 
+    def start_agent(self, target: str, user: str) -> None:
+        """Restore agent participation before clearing a legacy drain lease."""
+        self._validate(target, user, ())
+        self._remote(
+            target,
+            user,
+            "sudo -n /run/current-system/sw/bin/systemctl start hanix-agent.service",
+        )
+
     def _agent_inactive(self, target: str, user: str) -> bool:
         """Confirm the legacy agent cannot restart a relinquished workload."""
         output = self._remote(
@@ -236,7 +245,7 @@ class NodeDrainCoordinator:
             for assignment in assignments
             if isinstance(assignment.get("unit"), str)
         )
-        if self._fencer is None and assignments:
+        if legacy and self._fencer is None and assignments:
             raise MaintenanceError("assigned node drain verifier is unavailable")
         if legacy and self._fencer is None and units:
             raise MaintenanceError("legacy node drain verifier is unavailable")
@@ -272,7 +281,7 @@ class NodeDrainCoordinator:
             lease,
             target,
             user,
-            assignments,
+            assignments if legacy else (),
             legacy and not assignments,
         )
 
@@ -304,6 +313,8 @@ class NodeDrainCoordinator:
     def finish(self, request: DrainRequest) -> None:
         """Revoke the lease so the controller can schedule the node again."""
         if request.lease is not None:
+            if request.legacy_assignments and self._fencer is not None:
+                self._fencer.start_agent(request.target, request.user)
             self._client.revoke_lease(request.lease)
 
     def _released(self, request: DrainRequest) -> bool:

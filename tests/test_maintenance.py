@@ -72,6 +72,7 @@ class FakeFencer:
         """Store the state returned by remote inspection and stop operations."""
         self.safe = safe
         self.stopped: list[tuple[str, ...]] = []
+        self.started: list[tuple[str, str]] = []
 
     def verify_inactive(self, target: str, user: str, units: tuple[str, ...]) -> bool:
         """Return a deterministic unit-state result."""
@@ -81,6 +82,10 @@ class FakeFencer:
         """Record the unit set and report whether fencing completed."""
         self.stopped.append(units)
         return self.safe
+
+    def start_agent(self, target: str, user: str) -> None:
+        """Record restoration of the legacy node agent."""
+        self.started.append((target, user))
 
 
 class FencerRunner:
@@ -273,9 +278,10 @@ class TestNodeDrainCoordinator:
         assert proof["ownerSessionId"] == "boot-a"
         assert proof["generation"] == 7
         coordinator.finish(request)
+        assert fencer.started == [("192.0.2.11", "moss")]
 
-    def test_revoking_assignment_uses_fencing_during_generation_upgrade(self) -> None:
-        """Fence old agent reports even when the installed manifest is current."""
+    def test_current_assignment_uses_agent_drain_during_generation_upgrade(self) -> None:
+        """Keep the live agent running for fresh current-generation release proof."""
         client = DrainClient()
         active_system = "/nix/store/" + "a" * 32 + "-old-system"
         client.values["/hanix/v1/installed/slave-a"] = json.dumps(
@@ -300,15 +306,15 @@ class TestNodeDrainCoordinator:
         request = coordinator.begin(
             "slave-a", "192.0.2.11", "moss", active_system=active_system
         )
-        coordinator.wait(request)
-        proof = json.loads(client.values["/hanix/v1/nodes/slave-a/apps/web"])
-        assert proof["ownerSessionId"] == "boot-a"
-        assert fencer.stopped == [("web.service",)]
+        assert request.legacy_assignments == ()
+        assert request.legacy_idle is False
+        assert fencer.stopped == []
         coordinator.finish(request)
 
     def test_stale_durable_owner_is_fenced_when_assignment_is_gone(self) -> None:
         """Recover a revoked owner after an agent restart erased its assignment."""
         client = DrainClient()
+        client.values.pop("/hanix/v1/installed/slave-a")
         client.values["/hanix/v1/owners/web"] = json.dumps(
             {
                 "instance": "web",
@@ -342,6 +348,14 @@ class TestRemoteNodeFencer:
         assert all("StrictHostKeyChecking=yes" in call for call in runner.calls)
         assert "systemctl stop web.service" in runner.calls[0][-1]
         assert "systemctl stop hanix-agent.service" in runner.calls[1][-1]
+
+    def test_start_agent_uses_verified_ssh(self) -> None:
+        """Restore the legacy agent through passwordless verified SSH."""
+        runner = FencerRunner()
+        RemoteNodeFencer(runner).start_agent("192.0.2.11", "moss")
+        assert len(runner.calls) == 1
+        assert "StrictHostKeyChecking=yes" in runner.calls[0]
+        assert "systemctl start hanix-agent.service" in runner.calls[0][-1]
 
     def test_absent_unit_is_accepted_only_after_inactive_state_check(self) -> None:
         """Permit removed units only when fresh SSH inspection proves inactive."""
