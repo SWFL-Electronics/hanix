@@ -204,6 +204,24 @@ class TestNodeDrainCoordinator:
             coordinator.wait(request)
         coordinator.finish(request)
 
+    def test_fresh_fenced_failed_unit_proves_release(self) -> None:
+        """Accept a current agent's fenced proof for a failed, inactive unit."""
+        client = DrainClient()
+        client.values["/hanix/v1/nodes/slave-a/units/web.service"] = json.dumps(
+            {
+                "activeState": "failed",
+                "released": False,
+                "fenced": True,
+                "sessionId": "boot-a",
+                "observedAt": time.time(),
+            }
+        ).encode()
+        coordinator = NodeDrainCoordinator(client, timeout=0.1, poll_interval=0.001)
+        request = coordinator.begin("slave-a")
+        coordinator.wait(request)
+        coordinator.finish(request)
+        assert "/hanix/v1/maintenance/nodes/slave-a" not in client.values
+
     def test_idle_legacy_node_requires_remote_inactive_check(self) -> None:
         """Allow first upgrade only when old units have no active links."""
         client = DrainClient()

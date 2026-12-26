@@ -195,7 +195,7 @@ class MaintenanceGuard:
 
 
 class NodeDrainCoordinator:
-    """Exclude a node, wait for generation-bound release, then clear the drain."""
+    """Exclude a node, wait for generation-bound release or fencing, then resume."""
 
     _node_id = re.compile(r"^[a-z][a-z0-9-]*[a-z0-9]$|^[a-z]$")
 
@@ -354,7 +354,10 @@ class NodeDrainCoordinator:
             if not (
                 isinstance(observation, dict)
                 and observation.get("activeState") in {"inactive", "dead", "failed"}
-                and observation.get("released") is True
+                and (
+                    observation.get("released") is True
+                    or observation.get("fenced") is True
+                )
                 and observation.get("sessionId") == session
                 and isinstance(observed_at, (int, float))
                 and time.time() - observed_at <= self._observation_age
