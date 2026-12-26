@@ -297,10 +297,18 @@ class ControllerDaemon:
             if not self._dependency_ready(dependency, now)
         ]
         if missing:
-            if isinstance(current, dict) and current.get("desiredState") != "revoking":
-                self._revoke(
-                    instance, current_raw, current, "dependency unavailable", now
-                )
+            if isinstance(current, dict):
+                if current.get("desiredState") != "revoking":
+                    self._revoke(
+                        instance, current_raw, current, "dependency unavailable", now
+                    )
+                elif self._release_proven(instance, current, records, now):
+                    if current_raw is not None and not (
+                        self._client.delete_assignment_if_leader(
+                            key, current_raw, self._leader.session_id
+                        )
+                    ):
+                        return
             self._client.put(
                 f"/hanix/v1/apps/{instance}/status",
                 json.dumps(

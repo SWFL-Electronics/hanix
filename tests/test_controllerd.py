@@ -853,6 +853,61 @@ class TestControllerReconciliation:
         status = json.loads(daemon._client.values["/hanix/v1/apps/web/status"])
         assert status["state"] == "blocked"
 
+    def test_revoked_dependent_releases_while_blocked(self) -> None:
+        """Finish safe revocation while blocked, then place after recovery."""
+        daemon = self._daemon(self._snapshot())
+        assignment = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 3,
+            "specDigest": "digest",
+            "desiredState": "running",
+            "expiresAt": 130,
+        }
+        key = "/hanix/v1/assignments/web"
+        daemon._client.values[key] = json.dumps(assignment).encode()
+        app = {**self._app(), "dependencies": ["database"]}
+        identities = {"slave-a": {"role": "slave"}, "slave-b": {"role": "slave"}}
+        sessions = {"slave-a": "boot-a", "slave-b": "boot-b"}
+        installed = {
+            "slave-a": {"web": {"specDigest": "digest"}},
+            "slave-b": {"web": {"specDigest": "digest"}},
+        }
+        daemon._reconcile_application(
+            "web", app, "a" * 40, identities, sessions, installed, self._snapshot(), 100
+        )
+        assert json.loads(daemon._client.values[key])["desiredState"] == "revoking"
+
+        proof = {
+            "released": True,
+            "sessionId": "boot-a",
+            "ownerSessionId": "boot-a",
+            "generation": 3,
+            "observedAt": 101,
+        }
+        released = tuple(
+            (record_key, value)
+            for record_key, value in self._snapshot()
+            if record_key != "/hanix/v1/nodes/slave-a/apps/web"
+        ) + (("/hanix/v1/nodes/slave-a/apps/web", json.dumps(proof).encode()),)
+        daemon._reconcile_application(
+            "web", app, "a" * 40, identities, sessions, installed, released, 101
+        )
+        assert key not in daemon._client.values
+        blocked = json.loads(daemon._client.values["/hanix/v1/apps/web/status"])
+        assert blocked["state"] == "blocked"
+
+        daemon._client.values["/hanix/v1/apps/database/status"] = json.dumps(
+            {"state": "healthy", "observedAt": 102}
+        ).encode()
+        daemon._reconcile_application(
+            "web", app, "a" * 40, identities, sessions, installed, released, 103
+        )
+        replacement = json.loads(daemon._client.values[key])
+        assert replacement["generation"] == 4
+        assert replacement["node_id"] == "slave-b"
+
     def test_failure_cooldown_exhausts_then_resets_candidate(self) -> None:
         """Block exhausted nodes during cooldown and permit a later retry."""
         daemon = self._daemon(self._snapshot())
