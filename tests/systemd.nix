@@ -36,6 +36,14 @@ let
             await asyncio.sleep(0.1)
         assert failed.active == "failed"
         assert failed.result == "exit-code"
+        await adapter.reset_failed("hanix-dbus-failed-fixture.service")
+        await adapter.start("hanix-dbus-failed-fixture.service")
+        for _ in range(20):
+            retried = await adapter.state("hanix-dbus-failed-fixture.service")
+            if retried.active == "failed":
+                break
+            await asyncio.sleep(0.1)
+        assert retried.active == "failed"
 
     asyncio.run(check())
   '';

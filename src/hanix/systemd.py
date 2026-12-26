@@ -29,6 +29,9 @@ class UnitBackend(Protocol):
     async def start(self, unit: str) -> None:
         """Start one authorized unit."""
 
+    async def reset_failed(self, unit: str) -> None:
+        """Clear systemd failure state for one authorized recovery attempt."""
+
     async def stop(self, unit: str) -> None:
         """Stop one authorized unit."""
 
@@ -50,6 +53,11 @@ class SystemdAdapter:
         """Start one allowed unit and preserve systemd job semantics."""
         self._authorize(unit)
         await self._backend.start(unit)
+
+    async def reset_failed(self, unit: str) -> None:
+        """Clear failure state only for one declaratively authorized unit."""
+        self._authorize(unit)
+        await self._backend.reset_failed(unit)
 
     async def stop(self, unit: str) -> None:
         """Stop one allowed unit and preserve systemd job semantics."""
@@ -107,6 +115,10 @@ class DbusSystemdBackend:
     async def start(self, unit: str) -> None:
         """Request a systemd start job and wait for its D-Bus reply."""
         await self._require_manager().call_start_unit(unit, "replace")
+
+    async def reset_failed(self, unit: str) -> None:
+        """Clear systemd's failed state so an owned unit can be retried."""
+        await self._require_manager().call_reset_failed_unit(unit)
 
     async def stop(self, unit: str) -> None:
         """Request a systemd stop job and wait for its D-Bus reply."""

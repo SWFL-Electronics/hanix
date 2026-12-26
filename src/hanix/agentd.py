@@ -259,8 +259,15 @@ class AgentDaemon:
                         state = await adapter.state(unit)
                         generation = assignment.get("generation", 0)
                         request = (instance, generation, unit)
-                        if owns and state.active not in ("active", "failed"):
+                        if owns:
                             if request not in self._requested:
+                                if state.active == "failed":
+                                    await adapter.reset_failed(unit)
+                                    state = await adapter.state(unit)
+                            if request not in self._requested and state.active not in (
+                                "active",
+                                "failed",
+                            ):
                                 await adapter.start(unit)
                                 self._requested.add(request)
                                 state = await adapter.state(unit)

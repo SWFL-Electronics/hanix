@@ -23,6 +23,10 @@ class FakeBackend:
         """Record a start request."""
         self.operations.append(("start", unit))
 
+    async def reset_failed(self, unit: str) -> None:
+        """Record a failed-state reset."""
+        self.operations.append(("reset_failed", unit))
+
     async def stop(self, unit: str) -> None:
         """Record a stop request."""
         self.operations.append(("stop", unit))
@@ -40,6 +44,7 @@ class TestSystemdAdapter:
             """Run one authorized lifecycle sequence."""
             state = await adapter.state("hanix-fixture.service")
             await adapter.start("hanix-fixture.service")
+            await adapter.reset_failed("hanix-fixture.service")
             await adapter.stop("hanix-fixture.service")
             return state
 
@@ -48,6 +53,7 @@ class TestSystemdAdapter:
         assert [operation[0] for operation in backend.operations] == [
             "state",
             "start",
+            "reset_failed",
             "stop",
         ]
 
